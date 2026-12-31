@@ -1,0 +1,26 @@
+# Compiled binaries and build intermediates
+WGC_HDR_ITM.exe
+*.exe
+*.obj
+*.res
+*.pdb
+*.ilk
+*.exp
+*.lib
+*.map
+
+# Runtime outputs and user presets
+screenshots/
+presets/*.json
+!presets/Default.json
+.tmp_*.json
+
+# Python / IDE / OS clutter
+__pycache__/
+*.pyc
+.vs/
+.vscode/
+*.user
+*.suo
+Thumbs.db
+Desktop.ini

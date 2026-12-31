@@ -1,0 +1,129 @@
+THIRD-PARTY NOTICES
+===================
+
+This software incorporates algorithms adapted from the following open-source
+projects and published references:
+
+1. AMD FidelityFX Contrast Adaptive Sharpening (RCAS)
+-----------------------------------------------------
+The protected luminance RCAS pass in shaders.hlsl is adapted from AMD
+FidelityFX CAS / RCAS.
+
+Copyright (c) 2020-2023 Advanced Micro Devices, Inc. All rights reserved.
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in
+all copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
+THE SOFTWARE.
+
+2. OKLab Perceptual Color Space
+-------------------------------
+The OKLab forward and inverse transformation matrices are based on Bjorn
+Ottosson's OKLab color space (public domain / MIT):
+https://bottosson.github.io/posts/oklab/
+
+Copyright (c) 2020 Bjorn Ottosson
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+
+3. "RGB_D65_202_Rel_PeQ" BT.2020 PQ ICC profile (ReShade HDR PNG screenshots)
+------------------------------------------------------------------------------
+screenshot.cpp embeds, zlib-compressed and unmodified, the 4,344 byte ICC
+profile that ReShade writes into its HDR PNG screenshots. The profile header
+identifies libjxl ('jxl ') as its creator and its copyright tag reads "CC0".
+It is embedded in every screenshot this tool saves. ReShade's notice:
+
+Copyright 2014 Patrick Mours. All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice,
+   this list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+3. Neither the name of the copyright holder nor the names of its contributors
+   may be used to endorse or promote products derived from this software
+   without specific prior written permission.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+4. Lilium-style HDR analysis
+----------------------------
+The analysis passes in shaders.hlsl (luminance metrics, PQ waveform, CIE 1976
+u'v' diagram, false-color views) are an independent implementation of the kind
+of analysis popularized by Lilium's HDR analysis shaders. No Lilium source
+code is included. The gamut matrices are derived from the CIE primaries.
+
+5. C-Infinity Forward Rolloff (ApplyMarginDimmer)
+-------------------------------------------------
+The C-infinity flat-weighted rational shoulder formula in ApplyMarginDimmer
+(shaders.hlsl) is adapted from Musa's CInfinityRollOff formulation in RenoDX
+(MIT License): https://github.com/clshortfuse/renodx
+
+6. Gamut-Boundary Headroom Easing & Highlight Taper
+---------------------------------------------------
+The Display P3 target selection, Neutwo/hyperbolic gamut-headroom easing, and
+stop-tapered highlight saturation boost in MapGamutTarget (shaders.hlsl) are
+clean-room implementations informed by perceptual principles in Jon's RenoFX
+and Prism toolkits (MIT License): https://github.com/clshortfuse/renofx
+
+7. CIE 170-2:2015 / Stockman-Sharpe Y_F Luminance
+-------------------------------------------------
+The normalized physiological luminance weights LUMA_YF in shaders.hlsl are
+derived values computed from the public CIE 170-2:2015 / Stockman-Sharpe
+2-degree cone fundamentals (Stockman & Sharpe, 2000, Vision Research 40(13),
+1711-1737), using the D65 decomposition popularized by ShortFuse / RenoDX
+(MIT License).
+
+8. HAnS (Highlights Analysis System)
+------------------------------------
+The optional quarter-resolution local highlight modulator (CS_HansDownsample,
+CS_HansBlurH, CS_HansBlurV in shaders.hlsl) is a simplified local-contrast
+adaptation inspired by the box-blur/max-dilation method of Stojkovic et al.
+(2021), IEEE Access.
+
+9. Curved Specular Desaturation Concept
+---------------------------------------
+The optional post-ITM negative-safe curved linear desaturation helper
+(ApplyCurvedDesaturate in shaders.hlsl) is a clean-room luminance-preserving
+implementation inspired by Pumbo's CurvedDesaturate concept.
