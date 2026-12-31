@@ -1,10 +1,10 @@
 # ITM-Overlay
 
-**Give SDR games and apps rich, real-time HDR on your Windows HDR display — without touching the game.**
+**Give SDR games real-time HDR on your Windows HDR display without touching the game.**
 
-ITM-Overlay captures a windowed or borderless game, expands its highlights and colors for your monitor, and shows the HDR picture right on top. It works on Mini-LED, OLED, and standard HDR displays, while your mouse and keyboard keep going straight to the game as usual.
+ITM-Overlay captures a windowed or borderless game, expands its highlights and colors for your monitor, and shows the HDR picture right on top. 
 
-## External by Design
+## Runs Externally
 
 - **Runs outside the game.** No DLL injection, no hooks, no game-memory reads, and no game-file edits.
 - **Stays out of your way.** The HDR layer ignores clicks, never steals focus, and never sends input to your game.
@@ -16,26 +16,23 @@ ITM-Overlay captures a windowed or borderless game, expands its highlights and c
 
 - **Windows 11**, or **Windows 10 version 2004 or later**
 - An HDR display with **Windows HDR turned ON** (Settings → System → Display)
-- A DirectX 11 graphics card
 - An **SDR** game or app in **Borderless Windowed** or **Windowed** mode, with **in-game HDR, Auto HDR, and RTX HDR turned OFF**
 
 **Not supported:** exclusive fullscreen, always-on-top windows, duplicated displays (use **Extend**), and windows stretched across two monitors. Games running as Administrator may not work.
-
-**One monitor or two?** One HDR monitor is enough — HDR hides while you're in the settings window and comes back when you click your game. A second monitor simply lets you see changes live as you adjust them.
 
 ## Quick Start
 
 Download the latest zip from [GitHub Releases](https://github.com/zebancodes/ITM-Overlay/releases) and extract the whole folder. Keep `WGC_HDR_ITM.exe`, `shaders.hlsl`, and `presets\Default.json` together as packaged. (You can also [build from source](#building-from-source).)
 
 1. **Launch `WGC_HDR_ITM.exe`.** Control Studio opens and loads your saved `Default` preset if you have one. HDR stays off until you start it.
-2. **Pick a Display Starter** on the **Basic** tab: **Mini-LED**, **OLED**, or **Reference**. (**Undo** sits right beside them if you change your mind.)
-3. **Choose your game and start.** Use `<` and `>` to find a window tagged `[HDR display]`, then click **Start HDR** — or click **Focus in 5s** and switch to your game before the countdown finishes. (`[HDR display]` refers to the monitor; the game itself should stay in SDR.)
+2. **Pick a Display Starter** on the **Basic** tab: **Mini-LED**, **OLED**, or **Reference**.
+3. **Choose your game and start.** Use `<` and `>` to find a window tagged `[HDR display]`, then click **Start HDR** — or click **Focus in 5s** and switch to your game before the countdown finishes.
 4. **Set your brightness.** Click **Match** beside **Peak Brightness** to use the peak your display reports, or adjust the slider by eye.
 5. **Not sure what a setting does?** Hover over any control (or tab to it) for a plain-English tip at the bottom of the window.
 
-## Everyday Controls
+##  Controls
 
-### Display Starters
+### Display 
 
 | Starter | Best for | Dim Bright Scenes | Dim Screen Edges |
 |---|---|---|---|
@@ -69,8 +66,6 @@ Screen brightness is measured in **nits** (the standard unit for display brightn
 
 ### Advanced Tab
 
-You don't need this tab for everyday play, but it's there whenever you want deeper control.
-
 | Page | What you can tune |
 |---|---|
 | **Tone & Color** | Contrast, how brightly highlights stand out, how much full-screen bright scenes dim down, and color richness. |
@@ -96,13 +91,9 @@ You don't need this tab for everyday play, but it's there whenever you want deep
 
 Screenshots are saved as HDR PNGs in `screenshots\` next to the app and never overwrite older shots.
 
-> **Using one monitor?** Press `Ctrl+Alt+Shift+S` while you're in the game. Clicking over to Control Studio hides HDR, so its **Screenshot** button isn't available there.
-
 - **Shot Mode:** `After HDR` saves one HDR image, `Before + After` saves two separate files, and `Side-by-Side` combines both into one wide image.
 - **Shot Size:** `Compact (<10 MB)` is ready for Discord and may resize slightly to fit; `Lossless (16-bit)` keeps full resolution.
 - **Include Preview & Meters:** Leave this OFF for a clean shot even when meters or preview views are showing.
-
-Check shots before sharing — anything visible in the game window (including chat and player names) is captured.
 
 ## Troubleshooting
 
