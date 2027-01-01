@@ -4,6 +4,7 @@
 #include "overlay.h"
 #include "profiles.h"
 #include "render_loop.h"
+#include "ui_mask.h"
 #include "ui_renderer.h"
 #include "screenshot.h"
 #include "studio.h"
@@ -1170,6 +1171,35 @@ void TestLiliumAnalysis(ID3D11Device* dev, ID3D11DeviceContext* ctx, TestTracker
 }
 
 // Reported-peak policy, readout wording, and one enablement rule for drawing and clicking.
+// A version 3 preset, as earlier builds wrote it, from this build's version 4 text. Empty if the text does
+// not end in exactly the version 4 members, or uses the curve that older versions do not know.
+std::string AsV3Fixture(std::string v4) {
+    const std::string version = "\"version\": 4,";
+    const size_t at = v4.find(version);
+    const size_t cut = v4.find(",\n  \"renofxStart\": ");
+    if (at == std::string::npos || cut == std::string::npos || v4.find(version, at + 1) != std::string::npos ||
+        v4.find("\"toneCurve\": \"renofx\"") != std::string::npos) return {};
+    // One line per member, in this order, then the closing brace.
+    std::string_view rest = std::string_view(v4).substr(cut);
+    for (const char* key : { "renofxStart", "renofxRamp", "renofxGamutExp", "uiMaskFile", "invertMask" }) {
+        const std::string head = std::string(",\n  \"") + key + "\": ";
+        if (!rest.starts_with(head)) return {};
+        rest.remove_prefix(head.size());
+        const size_t end = rest.find_first_of(",\n");
+        if (end == 0 || end == std::string_view::npos) return {};
+        rest.remove_prefix(end);
+    }
+    if (rest != "\n}\n") return {};
+    v4 = v4.substr(0, cut) + "\n}\n";
+    return v4.replace(at, version.size(), "\"version\": 3,");
+}
+
+MaskLeaf LeafOf(std::wstring_view name) {
+    MaskLeaf leaf{};
+    TryMaskLeaf(name, leaf);
+    return leaf;
+}
+
 bool CheckUiContracts(std::string& why) {
     auto fail = [&why](const char* what) { why = what; return false; };
 
@@ -1252,11 +1282,41 @@ bool CheckUiContracts(std::string& why) {
     if (UiRenderer::ColorRangeHasNoEffect(s)) return fail("color_range_boost");
     s = Settings{}; s.targetGamma = 2.0f;
     if (UiRenderer::ColorRangeHasNoEffect(s)) return fail("color_range_low_gamma");
+    // RenoFX ITM fits its boost to the range, so the range matters there at any color boost.
+    for (const float boost : { 0.0f, 0.05f, 0.75f, 1.0f }) {
+        s = Settings{}; s.toneCurve = ToneCurve::RenoFX; s.renofxGamutExp = boost;
+        if (UiRenderer::ColorRangeHasNoEffect(s)) return fail("color_range_renofx");
+        s.toneCurve = ToneCurve::Rational;
+        if (!UiRenderer::ColorRangeHasNoEffect(s)) return fail("color_range_other_curve");
+    }
+
+    // The curve selector steps through all three and back, and never touches any curve's sliders.
+    {
+        Settings c{};
+        c.expansionStart = 0.5f; c.rationalShape = 3.0f; c.renofxStart = 0.3f; c.renofxRamp = 2.0f; c.renofxGamutExp = 0.25f;
+        HostCommand click{};
+        if (!ControlStudio::CommandForClick(UiControlId::CmbToneCurve, click) || click.op != SettingOp::Cycle) return fail("curve_command");
+        for (const ToneCurve want : { ToneCurve::Rational, ToneCurve::RenoFX, ToneCurve::SmoothPQ }) {
+            ApplySettingEdit(c, click.field, click.op, click.value);
+            if (c.toneCurve != want || !c.IsValid() || c.expansionStart != 0.5f || c.rationalShape != 3.0f || c.renofxStart != 0.3f ||
+                c.renofxRamp != 2.0f || c.renofxGamutExp != 0.25f) return fail("curve_cycle");
+            UiStatusSnapshot u{};
+            u.settings = c;
+            const std::pair<UiControlId, bool> enabled[] = {
+                { UiControlId::SldExpansionStart, want == ToneCurve::SmoothPQ }, { UiControlId::SldRationalShape, want == ToneCurve::Rational },
+                { UiControlId::SldRenofxStart, want == ToneCurve::RenoFX }, { UiControlId::SldRenofxRamp, want == ToneCurve::RenoFX },
+                { UiControlId::SldRenofxGamutExp, want == ToneCurve::RenoFX }, { UiControlId::SldEmissiveLift, want != ToneCurve::RenoFX }
+            };
+            for (const auto& [id, on] : enabled) {
+                if (ControlStudio::IsControlEnabledFresh(id, u, {}, 0, presets, false) != on) return fail("curve_enablement");
+            }
+        }
+    }
 
     // Every control on every page: drawn state equals click state.
     UiRenderer r;
     if (!r.Init(nullptr, nullptr, 96.0f)) return fail("renderer_init");
-    for (uint32_t bits = 0; bits < 64u; ++bits) {
+    for (uint32_t bits = 0; bits < 192u; ++bits) { // six switches, once per curve
         Settings v{};
         v.rcas = (bits & 1u) != 0;
         v.deband = (bits & 2u) != 0;
@@ -1264,7 +1324,8 @@ bool CheckUiContracts(std::string& why) {
         v.marginDimmer = v.localHighlights = (bits & 8u) != 0;
         v.multiScale = v.analysisOverlay = (bits & 16u) != 0;
         v.adaptation = (bits & 32u) ? AdaptationMode::SmoothAsymmetric : AdaptationMode::Off;
-        v.toneCurve = (bits & 1u) ? ToneCurve::Rational : ToneCurve::SmoothPQ;
+        v.toneCurve = static_cast<ToneCurve>(bits / 64u);
+        v.renofxGamutExp = (bits & 4u) ? 0.0f : 0.75f;
         v.preview = (bits & 2u) ? DebugMode::Split : DebugMode::Off;
         st.settings = v;
         for (uint32_t page = 0; page <= kAdvancedSubTabCount; ++page) {
@@ -1280,6 +1341,85 @@ bool CheckUiContracts(std::string& why) {
                 }
             }
         }
+    }
+
+    // The same parity for every UI mask state, and what each state allows.
+    {
+        const MaskLeaf file = LeafOf(L"mask a.png");
+        auto listed = std::make_shared<MaskCatalog>();
+        listed->serial = 5;
+        listed->leaves = { file };
+        for (uint32_t bits = 0; bits < 128u; ++bits) {
+            UiStatusSnapshot m{};
+            m.settings.marginDimmer = (bits & 1u) != 0;
+            m.settings.preview = (bits & 2u) ? DebugMode::Split : DebugMode::Off;
+            const bool selected = (bits & 4u) != 0;
+            if (selected) m.settings.uiMaskFile = file;
+            m.maskUsable = selected && (bits & 8u) != 0;
+            m.maskOverlay = selected && (bits & 16u) != 0;
+            m.maskRefreshing = (bits & 32u) != 0;
+            if (bits & 64u) m.maskCatalog = listed;
+            m.maskStatus = !selected ? MaskStatus::None : m.maskUsable ? MaskStatus::Ready : MaskStatus::Missing;
+            const bool limit = m.settings.marginDimmer || m.maskUsable;
+            const bool choice = selected || (bits & 64u) != 0;
+            const std::pair<UiControlId, bool> want[] = {
+                { UiControlId::SldMarginWhite, limit }, { UiControlId::BtnMatchEdgeWhite, limit },
+                { UiControlId::SldMarginFeather, m.settings.marginDimmer }, { UiControlId::SldMarginLeft, m.settings.marginDimmer },
+                { UiControlId::ChkMarginDimmer, true }, { UiControlId::BtnMaskRefresh, true },
+                { UiControlId::BtnMaskPrev, choice }, { UiControlId::BtnMaskNext, choice },
+                { UiControlId::ChkInvertMask, selected }, { UiControlId::ChkMaskOverlay, m.maskUsable || m.maskOverlay },
+                { UiControlId::SldSplit, m.settings.preview == DebugMode::Split && !m.maskOverlay }
+            };
+            for (const auto& [id, enabled] : want) {
+                if (ControlStudio::IsControlEnabledFresh(id, m, wins, 0, presets, false) != enabled) return fail("mask_enablement");
+            }
+            for (uint32_t page = 0; page <= kAdvancedSubTabCount; ++page) {
+                UiViewState vs{};
+                vs.page = page ? UiPage::Advanced : UiPage::Basic;
+                if (page) vs.advTab = static_cast<AdvancedSubTab>(page - 1u);
+                r.BuildLayout(960.0f, 760.0f, 0.0f, m, wins, 0, presets, 0, vs, false);
+                for (const auto& it : r.Items()) {
+                    if (it.id == UiControlId::None || (it.id == UiControlId::BtnShotOptions && OnOutputShotsTab(vs))) continue;
+                    if (it.enabled != ControlStudio::IsControlEnabledFresh(it.id, m, wins, 0, presets, false)) {
+                        why = "mask_parity:" + WideToUtf8(it.label);
+                        return false;
+                    }
+                    if (it.id == UiControlId::BtnCompareSplit &&
+                        it.toggled != (m.settings.preview == DebugMode::Split && !m.maskOverlay)) return fail("mask_compare_state");
+                }
+            }
+        }
+
+        // A press is honored only while the list, file and image it was about are still current.
+        UiStatusSnapshot now{};
+        now.settings.uiMaskFile = file;
+        now.maskCatalog = listed;
+        now.maskContentId = 9;
+        const ControlStudio::MaskIntent pressed = ControlStudio::MaskIntentOf(now);
+        auto holds = [&](UiControlId id, const UiStatusSnapshot& fresh) { return ControlStudio::MaskIntentHolds(id, pressed, fresh); };
+        UiStatusSnapshot otherList = now, otherFile = now, otherImage = now;
+        auto newer = std::make_shared<MaskCatalog>(*listed);
+        newer->serial = 6;
+        otherList.maskCatalog = newer;
+        otherFile.settings.uiMaskFile = LeafOf(L"b.png");
+        otherImage.maskContentId = 10;
+        for (const UiControlId id : { UiControlId::BtnMaskPrev, UiControlId::BtnMaskNext, UiControlId::ChkInvertMask,
+                                      UiControlId::ChkMaskOverlay, UiControlId::BtnMaskRefresh }) {
+            const bool refresh = id == UiControlId::BtnMaskRefresh;
+            if (!holds(id, now) || holds(id, otherList) != refresh || holds(id, otherFile) != refresh ||
+                holds(id, otherImage) == (id == UiControlId::ChkMaskOverlay)) return fail("mask_stale_gesture");
+        }
+        // Commands carry that state; Diagnostic View leaves Mask Overlay before it cycles anything.
+        HostCommand c{};
+        if (!ControlStudio::MaskCommandForClick(UiControlId::BtnMaskPrev, now, c) || c.type != HostCommandType::CycleMask ||
+            c.maskStep != -1 || c.maskCatalogSerial != 5 ||
+            !ControlStudio::MaskCommandForClick(UiControlId::ChkInvertMask, now, c) || c.type != HostCommandType::EditSetting ||
+            c.field != SettingField::InvertMask || !(c.expectedMaskLeaf == file) ||
+            !ControlStudio::MaskCommandForClick(UiControlId::ChkMaskOverlay, now, c) || c.flag || c.expectedMaskContentId != 9 ||
+            ControlStudio::MaskCommandForClick(UiControlId::CmbPreview, now, c)) return fail("mask_commands");
+        now.maskOverlay = true;
+        if (!ControlStudio::MaskCommandForClick(UiControlId::CmbPreview, now, c) ||
+            c.type != HostCommandType::ToggleMaskOverlay || !c.flag) return fail("mask_view_exit");
     }
 
     // Percentages are display only, and a Shift step stays visible.
@@ -1299,9 +1439,26 @@ bool CheckUiContracts(std::string& why) {
         shown(AdvancedSubTab::EdgeDimming, UiControlId::SldMarginLeft) != L"0%" ||
         shown(AdvancedSubTab::Analysis, UiControlId::SldSplit) != L"50%" ||
         shown(AdvancedSubTab::ToneColor, UiControlId::SldLocalHighlightFloor) != L"35%" ||
+        shown(AdvancedSubTab::ToneColor, UiControlId::CmbToneCurve) != L"PQ Quartic v" ||
+        shown(AdvancedSubTab::ToneColor, UiControlId::SldRenofxStart) != L"0.15" ||
+        shown(AdvancedSubTab::ToneColor, UiControlId::SldRenofxRamp) != L"1.00" ||
+        shown(AdvancedSubTab::ToneColor, UiControlId::SldRenofxGamutExp) != L"75%" ||
         shown(AdvancedSubTab::Filters, UiControlId::SldRcasAmount) != L"1.00") return fail("percent_format");
     st.settings.marginFeather = 0.03125f;
     st.settings.top = 0.0825f;
+    st.settings.renofxGamutExp = 0.7625f;
+    st.settings.toneCurve = ToneCurve::RenoFX;
+    if (shown(AdvancedSubTab::ToneColor, UiControlId::SldRenofxGamutExp) != L"76.25%" ||
+        shown(AdvancedSubTab::ToneColor, UiControlId::CmbToneCurve) != L"RenoFX ITM v") return fail("renofx_values");
+    HudData hud{};
+    for (const auto& [curve, name] : { std::pair<ToneCurve, const wchar_t*>{ ToneCurve::SmoothPQ, L"\nPQ Quartic " },
+                                       { ToneCurve::Rational, L"\nClassic " }, { ToneCurve::RenoFX, L"\nRenoFX ITM " } }) {
+        hud.curve = curve;
+        for (const bool metrics : { false, true }) {
+            hud.hasMetrics = metrics;
+            if (AnalysisHud::FormatText(hud).find(name) == std::wstring::npos) return fail("meter_curve_name");
+        }
+    }
     if (shown(AdvancedSubTab::EdgeDimming, UiControlId::SldMarginFeather) != L"3.125%" ||
         shown(AdvancedSubTab::EdgeDimming, UiControlId::SldMarginTop) != L"8.25%") return fail("percent_fine_step");
 
@@ -1506,7 +1663,7 @@ bool CheckPresetLifecycle(TestTracker& tt, std::string& why) {
     h.DrainCommands();
     if (snap().settings.marginWhiteNits != 210.0f) return fail("match_edge_latest");
 
-    // Peak drag: Edge Limit comes back on the way up and on Escape; releasing low keeps the lower limit.
+    // Peak drag: Limit comes back on the way up and on Escape; releasing low keeps the lower limit.
     if (!h.LoadPreset(L"Alpha", err, false)) return fail("load_alpha_3");
     auto pair = [&](float peak, float edge) {
         const Settings s = snap().settings;
@@ -1587,18 +1744,23 @@ bool CheckSliderReversal(TestTracker& tt, std::string& why) {
         UiControlId id;
         SettingField field;
         double ticksPerUnit; // Shift ticks in 1.0
-        float xDip, atX;     // a point that used to store the float just below atX
+        float xInRow, atX;   // offset from the row's left edge that used to store the float just below atX
         float offUlp;        // the value older presets hold there
-        uint32_t atXBits;
+        uint32_t atXBits;    // 0: new in version 4, so no older values; only the sweep, reversal and limit checks
+        size_t minValues = 150; // distinct values the pointer reaches
     };
     for (const SliderCase& c : {
              SliderCase{ AdvancedSubTab::EdgeDimming, UiControlId::SldMarginFeather, SettingField::MarginFeather, 800.0,
-                         211.0f, 0.025f, 0.024999999f, 0x3ccccccdu },
+                         201.0f, 0.025f, 0.024999999f, 0x3ccccccdu },
              SliderCase{ AdvancedSubTab::Analysis, UiControlId::SldSplit, SettingField::Split, 400.0,
-                         201.0f, 0.05f, 0.049999997f, 0x3d4ccccdu } }) {
+                         191.0f, 0.05f, 0.049999997f, 0x3d4ccccdu },
+             SliderCase{ AdvancedSubTab::ToneColor, UiControlId::SldRenofxStart, SettingField::RenofxStart, 400.0, 0.0f, 0.0f, 0.0f, 0u, 120 },
+             SliderCase{ AdvancedSubTab::ToneColor, UiControlId::SldRenofxRamp, SettingField::RenofxRamp, 80.0, 0.0f, 0.0f, 0.0f, 0u, 120 },
+             SliderCase{ AdvancedSubTab::ToneColor, UiControlId::SldRenofxGamutExp, SettingField::RenofxGamutExp, 80.0, 0.0f, 0.0f, 0.0f, 0u, 81 } }) {
         UiStatusSnapshot st{};
         st.settings.marginDimmer = true;
         st.settings.preview = DebugMode::Split;
+        st.settings.toneCurve = ToneCurve::RenoFX;
         UiViewState vs{};
         vs.page = UiPage::Advanced;
         vs.advTab = c.tab;
@@ -1655,7 +1817,7 @@ bool CheckSliderReversal(TestTracker& tt, std::string& why) {
             return !dirty();
         };
 
-        if (ControlStudio::SliderValueAt(it, c.xDip, false) != c.atX) return fail("pointer_decimal");
+        if (c.atXBits != 0 && ControlStudio::SliderValueAt(it, it.rect.left + c.xInRow, false) != c.atX) return fail("pointer_decimal");
         std::vector<float> values;
         for (const bool fine : { false, true }) {
             for (float x = std::floor(trL); x <= std::ceil(trR); x += 1.0f) {
@@ -1664,11 +1826,35 @@ bool CheckSliderReversal(TestTracker& tt, std::string& why) {
                 if (std::find(values.begin(), values.end(), v) == values.end()) values.push_back(v);
             }
         }
-        if (values.size() < 150 || std::find(values.begin(), values.end(), it.minVal) == values.end() ||
+        if (values.size() < c.minValues || std::find(values.begin(), values.end(), it.minVal) == values.end() ||
             std::find(values.begin(), values.end(), it.maxVal) == values.end()) return fail("pointer_sweep_range");
         for (const float v : values) {
             if (!saveReload(v)) return fail("pointer_save_reload");
             if (!reverses(v)) return fail("pointer_key_reversal");
+        }
+
+        // A step cut short at a limit does not come back to the value before it.
+        auto limits = [&]() -> bool {
+            const float nearMax = it.maxVal - it.step * 0.4f;
+            const float nearMin = it.minVal + it.step * 0.4f;
+            for (const auto& [start, quarterSteps] : { std::pair<float, int>{ nearMax, 4 }, { nearMin, -4 } }) {
+                if (!saveReload(start)) return fail("limit_save_reload");
+                keys.Reset();
+                press(quarterSteps);
+                const float limit = quarterSteps > 0 ? it.maxVal : it.minVal;
+                if (value() != limit || keys.valid) return fail("limit_clamp");
+                press(-quarterSteps);
+                if (value() == start || !dirty()) return fail("limit_reversal_clean");
+                press(quarterSteps);
+                if (value() != limit || !dirty()) return fail("limit_return");
+            }
+            return true;
+        };
+        if (c.atXBits == 0) {
+            const float factory = GetSettingValue(Settings{}, c.field);
+            if (std::find(values.begin(), values.end(), factory) == values.end()) return fail("factory_not_on_a_tick");
+            if (!limits()) return false;
+            continue;
         }
 
         // Presets saved by earlier versions keep their float.
@@ -1757,20 +1943,7 @@ bool CheckSliderReversal(TestTracker& tt, std::string& why) {
         for (int i = 0; i < away; ++i) press(-4);
         if (!isAtX()) return fail("same_value_defaults");
 
-        // A step cut short at a limit does not come back to the value before it.
-        const float nearMax = it.maxVal - it.step * 0.4f;
-        const float nearMin = it.minVal + it.step * 0.4f;
-        for (const auto& [start, quarterSteps] : { std::pair<float, int>{ nearMax, 4 }, { nearMin, -4 } }) {
-            if (!saveReload(start)) return fail("limit_save_reload");
-            keys.Reset();
-            press(quarterSteps);
-            const float limit = quarterSteps > 0 ? it.maxVal : it.minVal;
-            if (value() != limit || keys.valid) return fail("limit_clamp");
-            press(-quarterSteps);
-            if (value() == start || !dirty()) return fail("limit_reversal_clean");
-            press(quarterSteps);
-            if (value() != limit || !dirty()) return fail("limit_return");
-        }
+        if (!limits()) return false;
     }
     h.Shutdown();
     return true;
@@ -2155,8 +2328,8 @@ void TestPresetVersions(TestTracker& tt) {
     s.outputDither = true;
     std::wstring err;
     Settings got{};
-    const std::string json = ProfileStore::SerializeJson(s);
-    bool ok = ProfileStore::ParseJsonStrict(json, got, err) && got.analysisOverlay && !got.showMetricsHud &&
+    const std::string json = AsV3Fixture(ProfileStore::SerializeJson(s));
+    bool ok = !json.empty() && ProfileStore::ParseJsonStrict(json, got, err) && got.analysisOverlay && !got.showMetricsHud &&
               got.showWaveform && !got.showCie && got.shotMode == ShotMode::SideBySide &&
               got.shotSize == ShotSize::Lossless && got.shotIncludeHud && got.preview == DebugMode::Gamut &&
               got.aplFloor == 0.28f && got.emissiveLift == 0.25f && got.gamutTarget == GamutTarget::Bt2020 &&
@@ -2164,10 +2337,11 @@ void TestPresetVersions(TestTracker& tt) {
               got.localHighlightFloor == 0.42f && got.outputDither;
 
     // Version 2 legacy preset still loads cleanly with defaults for v3 fields.
-    std::string v2 = ProfileStore::SerializeJson(Settings{});
-    v2.replace(v2.find("\"version\": 3"), 12, "\"version\": 2");
+    std::string v2 = AsV3Fixture(ProfileStore::SerializeJson(Settings{}));
+    const size_t verV2 = v2.find("\"version\": 3");
     const size_t cutV2 = v2.find(",\n  \"aplFloor\"");
-    ok = ok && cutV2 != std::string::npos;
+    ok = ok && verV2 != std::string::npos && cutV2 != std::string::npos;
+    if (ok) v2.replace(verV2, 12, "\"version\": 2");
     if (ok) v2 = v2.substr(0, cutV2) + "\n}\n";
     Settings legacyV2{};
     ok = ok && ProfileStore::ParseJsonStrict(v2, legacyV2, err) &&
@@ -2175,9 +2349,10 @@ void TestPresetVersions(TestTracker& tt) {
 
     // Version 1 (exact legacy key set) still loads with defaults for v2+v3 fields.
     std::string v1 = v2;
-    v1.replace(v1.find("\"version\": 2"), 12, "\"version\": 1");
+    const size_t verV1 = v1.find("\"version\": 2");
     const size_t cutV1 = v1.find(",\n  \"analysisOverlay\"");
-    ok = ok && cutV1 != std::string::npos;
+    ok = ok && verV1 != std::string::npos && cutV1 != std::string::npos;
+    if (ok) v1.replace(verV1, 12, "\"version\": 1");
     if (ok) v1 = v1.substr(0, cutV1) + "\n}\n";
     Settings legacyV1{};
     ok = ok && ProfileStore::ParseJsonStrict(v1, legacyV1, err) && !legacyV1.analysisOverlay &&
@@ -4757,8 +4932,8 @@ void TestColorScienceTier2AndStarters(ID3D11Device* dev, ID3D11DeviceContext* ct
 
         Settings rt{};
         std::wstring perr;
-        const std::string v3Json = ProfileStore::SerializeJson(ml);
-        const bool v3RoundTrip = ProfileStore::ParseJsonStrict(v3Json, rt, perr) &&
+        const std::string v3Json = AsV3Fixture(ProfileStore::SerializeJson(ml));
+        const bool v3RoundTrip = !v3Json.empty() && ProfileStore::ParseJsonStrict(v3Json, rt, perr) &&
                                  rt.ColorEquals(ml) &&
                                  rt.marginDimmer == ml.marginDimmer &&
                                  rt.marginWhiteNits == ml.marginWhiteNits &&
@@ -4809,7 +4984,7 @@ void TestColorScienceTier2AndStarters(ID3D11Device* dev, ID3D11DeviceContext* ct
                 Settings sp{};
                 sp.displayPeakNits = 1207.0f;
                 sp.marginWhiteNits = 1207.0f;
-                std::string j = ProfileStore::SerializeJson(sp);
+                std::string j = AsV3Fixture(ProfileStore::SerializeJson(sp));
                 size_t p = j.find("\"marginWhiteNits\"");
                 if (p != std::string::npos) {
                     size_t col = j.find(':', p);
@@ -4821,7 +4996,7 @@ void TestColorScienceTier2AndStarters(ID3D11Device* dev, ID3D11DeviceContext* ct
                 return j;
             }(),
             []() {
-                std::string j = ProfileStore::SerializeJson(Settings{});
+                std::string j = AsV3Fixture(ProfileStore::SerializeJson(Settings{}));
                 size_t p = j.find("\"gamutTarget\"");
                 if (p != std::string::npos) {
                     size_t q1 = j.find('"', p + 13);
@@ -4834,7 +5009,7 @@ void TestColorScienceTier2AndStarters(ID3D11Device* dev, ID3D11DeviceContext* ct
         for (const auto& bc : badCases) {
             Settings dummy{};
             std::wstring berr;
-            if (!ProfileStore::ParseJsonStrict(bc, dummy, berr)) ++badRejected;
+            if (!bc.empty() && !ProfileStore::ParseJsonStrict(bc, dummy, berr)) ++badRejected;
         }
         char mj[320]{};
         std::snprintf(mj, sizeof(mj),
@@ -4845,6 +5020,2082 @@ void TestColorScienceTier2AndStarters(ID3D11Device* dev, ID3D11DeviceContext* ct
         bool ok = startersOk && v1Loaded && v2Loaded && v3RoundTrip && badRejected == 11;
         tt.Check("display_starters_oled_miniled_and_presets_v3", ok, ok ? 1.0 : 0.0, 1.0, "", mj);
     }
+}
+
+// ============================================================================
+// Custom UI mask
+// ============================================================================
+// Small PNGs written by hand (stored deflate), so every byte of a fixture is under the test's control and
+// two images of one size always make files of one size.
+void AppendBe32(std::vector<uint8_t>& out, uint32_t v) {
+    for (int shift = 24; shift >= 0; shift -= 8) out.push_back(static_cast<uint8_t>(v >> shift));
+}
+
+void AppendPngChunk(std::vector<uint8_t>& out, const char* type, const std::vector<uint8_t>& data) {
+    AppendBe32(out, static_cast<uint32_t>(data.size()));
+    std::vector<uint8_t> body(type, type + 4);
+    body.insert(body.end(), data.begin(), data.end());
+    uint32_t crc = 0xFFFFFFFFu;
+    for (const uint8_t b : body) {
+        crc ^= b;
+        for (int k = 0; k < 8; ++k) crc = (crc & 1u) ? (0xEDB88320u ^ (crc >> 1)) : (crc >> 1);
+    }
+    out.insert(out.end(), body.begin(), body.end());
+    AppendBe32(out, crc ^ 0xFFFFFFFFu);
+}
+
+// Damage inside the compressed image data. Every chunk around it stays valid, checksum included.
+enum class PngDamage {
+    None, ReservedBlock, CutShort, BadAdler, BadFilter, Trailing, // the ones the live test repeats
+    NoAdler, MissingByte, ExtraByte, BadHeader, Dictionary, Count
+};
+
+struct PngSpec {
+    uint32_t w = 1, h = 1;
+    uint8_t colorType = 0; // 0 gray, 2 RGB, 3 palette, 6 RGBA; `samples` are always 8 bits each
+    std::vector<uint8_t> samples;
+    std::vector<uint8_t> palette, paletteAlpha;
+    const char* extraChunk = nullptr; // written before the image data
+    PngDamage damage = PngDamage::None;
+    uint8_t depth = 8, interlace = 0; // other values only with a finished stream in `zlib`
+    std::vector<uint8_t> zlib;        // replaces the stream made from `samples`
+    bool split = false;               // several image data chunks, two of them empty
+    bool gap = false;                 // another chunk in the middle of those
+};
+
+std::vector<uint8_t> MakePng(const PngSpec& s) {
+    const uint32_t channels = s.colorType == 2 ? 3u : s.colorType == 6 ? 4u : 1u;
+    std::vector<uint8_t> raw;
+    const size_t stride = static_cast<size_t>(s.w) * channels;
+    for (uint32_t y = 0; s.zlib.empty() && y < s.h; ++y) {
+        raw.push_back(0); // no row filter
+        raw.insert(raw.end(), s.samples.begin() + static_cast<ptrdiff_t>(y * stride),
+                   s.samples.begin() + static_cast<ptrdiff_t>((y + 1) * stride));
+    }
+    if (s.damage == PngDamage::BadFilter) raw[0] = 5;
+    if (s.damage == PngDamage::MissingByte) raw.pop_back();
+    if (s.damage == PngDamage::ExtraByte) raw.push_back(0);
+    std::vector<uint8_t> z = { 0x78, 0x01 };
+    for (size_t at = 0; at < raw.size();) {
+        const size_t n = std::min<size_t>(65535, raw.size() - at);
+        z.push_back(at + n == raw.size() ? 1 : 0);
+        z.push_back(static_cast<uint8_t>(n)); z.push_back(static_cast<uint8_t>(n >> 8));
+        z.push_back(static_cast<uint8_t>(~n)); z.push_back(static_cast<uint8_t>(~n >> 8));
+        z.insert(z.end(), raw.begin() + static_cast<ptrdiff_t>(at), raw.begin() + static_cast<ptrdiff_t>(at + n));
+        at += n;
+    }
+    uint32_t a = 1, b = 0;
+    for (const uint8_t v : raw) { a = (a + v) % 65521u; b = (b + a) % 65521u; }
+    AppendBe32(z, (b << 16) | a);
+    switch (s.damage) {
+    case PngDamage::ReservedBlock: z[2] = 0x07; break; // the unused fourth block type
+    case PngDamage::CutShort:      z.resize(4); break;
+    case PngDamage::NoAdler:       z.resize(z.size() - 4); break;
+    case PngDamage::BadAdler:      z.back() ^= 1; break;
+    case PngDamage::Trailing:      z.push_back(0); break;
+    case PngDamage::BadHeader:     z[1] = 0x02; break;
+    case PngDamage::Dictionary:    z[1] = 0x20; break; // a valid header that asks for a preset dictionary
+    default: break;
+    }
+    if (!s.zlib.empty()) z = s.zlib;
+
+    std::vector<uint8_t> png = { 0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n' };
+    std::vector<uint8_t> ihdr;
+    AppendBe32(ihdr, s.w);
+    AppendBe32(ihdr, s.h);
+    ihdr.insert(ihdr.end(), { s.depth, s.colorType, 0, 0, s.interlace });
+    AppendPngChunk(png, "IHDR", ihdr);
+    if (!s.palette.empty()) AppendPngChunk(png, "PLTE", s.palette);
+    if (!s.paletteAlpha.empty()) AppendPngChunk(png, "tRNS", s.paletteAlpha);
+    if (s.extraChunk) AppendPngChunk(png, s.extraChunk, { 0, 0, 0, 1, 0, 0, 0, 0 });
+    if (s.split) {
+        AppendPngChunk(png, "IDAT", {});
+        AppendPngChunk(png, "IDAT", { z.begin(), z.begin() + 3 });
+        if (s.gap) AppendPngChunk(png, "teXt", { 'a', 0, 'b' });
+        AppendPngChunk(png, "IDAT", {});
+        z.erase(z.begin(), z.begin() + 3);
+    }
+    AppendPngChunk(png, "IDAT", z);
+    AppendPngChunk(png, "IEND", {});
+    return png;
+}
+
+std::vector<uint8_t> GrayPng(uint32_t w, uint32_t h, const std::function<uint8_t(uint32_t, uint32_t)>& at,
+                             PngDamage damage = PngDamage::None) {
+    PngSpec s{};
+    s.w = w; s.h = h; s.damage = damage;
+    for (uint32_t y = 0; y < h; ++y) {
+        for (uint32_t x = 0; x < w; ++x) s.samples.push_back(at(x, y));
+    }
+    return MakePng(s);
+}
+
+// A private "<temp>\masks" folder. Only files it wrote, matched by identity, are ever deleted.
+struct MaskFolder {
+    TempDir root;
+    std::wstring dir; // without a trailing separator; empty if unavailable
+    std::vector<std::pair<std::wstring, FileIdentity>> files;
+    std::vector<std::wstring> subdirs;
+    explicit MaskFolder(const wchar_t* tag, bool create = true) : root(tag) {
+        if (!root.path.empty() && (!create || root.MakeDir(L"masks"))) dir = root.path + L"masks";
+    }
+    ~MaskFolder() {
+        for (const auto& [name, id] : files) DeleteOwnedFileIfMatch(name, id);
+        for (const auto& s : subdirs) RemoveDirectoryW(s.c_str()); // removes a junction, never its target
+    }
+    std::wstring PathOf(const std::wstring& leaf) const { return dir + L"\\" + leaf; }
+    bool WriteAt(const std::wstring& path, const std::vector<uint8_t>& data) {
+        HANDLE h = CreateFileW(path.c_str(), GENERIC_WRITE | FILE_READ_ATTRIBUTES, 0, nullptr, CREATE_NEW,
+                               FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return false;
+        files.push_back({ path, CaptureFileIdentity(h) });
+        DWORD wr = 0;
+        const bool ok = data.empty() || (WriteFile(h, data.data(), static_cast<DWORD>(data.size()), &wr, nullptr) && wr == data.size());
+        CloseHandle(h);
+        return ok;
+    }
+    bool Write(const std::wstring& leaf, const std::vector<uint8_t>& data) { return !dir.empty() && WriteAt(PathOf(leaf), data); }
+    // New content in the same file, with the old identity, write time and, unless allowed, size.
+    bool Rewrite(const std::wstring& leaf, const std::vector<uint8_t>& data, bool anySize = false) {
+        HANDLE h = CreateFileW(PathOf(leaf).c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return false;
+        FILETIME created{}, accessed{}, written{};
+        LARGE_INTEGER size{};
+        DWORD wr = 0;
+        const bool ok = GetFileTime(h, &created, &accessed, &written) && GetFileSizeEx(h, &size) &&
+                        (anySize || size.QuadPart == static_cast<LONGLONG>(data.size())) &&
+                        WriteFile(h, data.data(), static_cast<DWORD>(data.size()), &wr, nullptr) && wr == data.size() &&
+                        SetEndOfFile(h) &&
+                        SetFileTime(h, &created, &accessed, &written);
+        CloseHandle(h);
+        return ok;
+    }
+};
+
+struct MaskSwap { // replaces one listed file just before it would be opened
+    static std::wstring path, moved;
+    static std::vector<uint8_t> data;
+    static MaskFolder* folder;
+    static void Run() {
+        if (MoveFileExW(path.c_str(), moved.c_str(), 0)) folder->WriteAt(path, data);
+    }
+};
+std::wstring MaskSwap::path, MaskSwap::moved;
+std::vector<uint8_t> MaskSwap::data;
+MaskFolder* MaskSwap::folder = nullptr;
+
+struct MaskHookGuard {
+    ~MaskHookGuard() {
+        MaskTestHooks::failComInit.store(0);
+        MaskTestHooks::failDecoder.store(0);
+        MaskTestHooks::failStripAlloc.store(0);
+        MaskTestHooks::reportFileAsReparse.store(0);
+        MaskTestHooks::beforeFileOpen.store(nullptr);
+        MaskTestHooks::afterFileRead.store(nullptr);
+        MaskTestHooks::changeTimeAfterRead.store(0);
+        MaskTestHooks::workerBarrier.store(nullptr);
+    }
+};
+
+void TestMaskDecodeAndContainment(TestTracker& tt) {
+    const char* kName = "ui_mask_decode_and_containment";
+    MaskHookGuard hooks;
+    std::string why;
+    auto need = [&why](bool cond, const char* what) {
+        if (!cond && why.empty()) why = what;
+        return cond;
+    };
+    ComPtr<IWICImagingFactory> wic;
+    need(SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(wic.GetAddressOf()))), "wic");
+    MaskFolder f(L"mask_ok");
+    need(!f.dir.empty(), "temp_dir");
+    uint32_t valid = 0, rejected = 0;
+    int gray = -1, red = -1, green = -1, blue = -1, half = -1, transparent = -1;
+    uint64_t escaped = 0;
+
+    auto decode = [&](const PngSpec& s, MaskPixels& px) { return DecodeMaskPng(wic.Get(), MakePng(s), {}, px); };
+    auto load = [&](const std::wstring& dir, const MaskLeaf& leaf, bool create = false) {
+        MaskResult r;
+        RunMaskRequest(dir, { 1, leaf, create }, wic.Get(), {}, r);
+        return r;
+    };
+    if (why.empty()) { // 1: opaque gray ramp, 256 levels in two rows
+        PngSpec s{};
+        s.w = 128; s.h = 2;
+        for (int i = 0; i < 256; ++i) s.samples.push_back(static_cast<uint8_t>(i));
+        MaskPixels px;
+        bool ok = decode(s, px) == MaskStatus::Ready && px && px->width == 128 && px->height == 2 && px->r8.size() == 256;
+        for (int i = 0; ok && i < 256; ++i) ok = px->r8[static_cast<size_t>(i)] == i;
+        if (need(ok, "gray_ramp")) { ++valid; gray = px->r8[128]; }
+    }
+    if (why.empty()) { // 2: primaries, and four different corners in row order
+        PngSpec s{};
+        s.w = 3; s.h = 2; s.colorType = 2;
+        s.samples = { 255,0,0, 0,255,0, 0,0,255,  10,10,10, 90,90,90, 200,200,200 };
+        MaskPixels px;
+        const bool ok = decode(s, px) == MaskStatus::Ready && px->r8 == std::vector<uint8_t>{ 54, 182, 18, 10, 90, 200 };
+        if (need(ok, "primaries")) { ++valid; red = px->r8[0]; green = px->r8[1]; blue = px->r8[2]; }
+    }
+    if (why.empty()) { // 3: straight alpha, including both ends
+        PngSpec s{};
+        s.w = 4; s.h = 1; s.colorType = 6;
+        s.samples = { 255,255,255,128, 255,255,255,0, 255,255,255,255, 0,0,0,255 };
+        MaskPixels px;
+        const bool ok = decode(s, px) == MaskStatus::Ready && px->r8 == std::vector<uint8_t>{ 128, 0, 255, 0 };
+        if (need(ok, "straight_alpha")) { ++valid; half = px->r8[0]; transparent = px->r8[1]; }
+    }
+    if (why.empty()) { // 4: palette with transparency
+        PngSpec s{};
+        s.w = 4; s.h = 1; s.colorType = 3;
+        s.palette = { 255,255,255, 255,255,255, 255,0,0, 255,255,255 };
+        s.paletteAlpha = { 255, 0, 255, 128 };
+        s.samples = { 0, 1, 2, 3 };
+        MaskPixels px;
+        if (need(decode(s, px) == MaskStatus::Ready && px->r8 == std::vector<uint8_t>{ 255, 0, 54, 128 }, "palette_alpha")) ++valid;
+    }
+    if (why.empty()) { // what the strict stream check must let through
+        PngSpec black{}, split{}, fixed{}, dynamic{};
+        black.samples = { 0 };
+        split.w = 3;
+        split.samples = { 7, 8, 9 };
+        split.split = true;
+        fixed.w = 24; fixed.h = 4; // fixed Huffman codes and matches
+        fixed.zlib = {
+            0x78, 0x01, 0x63, 0x60, 0xD0, 0x08, 0xA8, 0x58, 0x70, 0x02, 0x0B, 0xC9, 0xA8, 0x19, 0x58, 0xB9, 0xF0, 0x24, 0x26, 0xC9, 0xC0, 0xA4,
+            0x15, 0x54, 0xB5, 0xE8, 0x14, 0x26, 0xC9, 0xC0, 0xAC, 0x1D, 0x5C, 0xBD, 0xF8, 0x34, 0x26, 0x09, 0x00, 0x38, 0x75, 0x26, 0x11
+        };
+        dynamic.w = dynamic.h = 24; // dynamic Huffman codes, interlaced, 4 bits per sample
+        dynamic.depth = 4; dynamic.interlace = 1;
+        dynamic.zlib = {
+            0x78, 0xDA, 0xBD, 0x8E, 0xB1, 0x09, 0xC0, 0x40, 0x0C, 0x03, 0x0F, 0x0C, 0x9A, 0x47, 0xE0, 0x85, 0xB4, 0xFF, 0x14, 0x29, 0xDE, 0x5F,
+            0x98, 0x94, 0x81, 0x74, 0x46, 0xDC, 0x49, 0xA6, 0x4C, 0x20, 0x60, 0x23, 0x10, 0x44, 0x50, 0x6E, 0x22, 0x70, 0x17, 0x22, 0x88, 0xAC,
+            0x3B, 0xBA, 0xD8, 0x90, 0x39, 0xE2, 0x3B, 0x74, 0xD7, 0x88, 0xE3, 0x4E, 0xD5, 0x97, 0xF0, 0x54, 0xAF, 0xB9, 0x35, 0xBA, 0xFE, 0xF9,
+            0x17, 0x7B, 0x00, 0x19, 0xA1, 0x26, 0x6E
+        };
+        auto shows = [&](const PngSpec& s, auto&& at) {
+            MaskPixels px;
+            if (decode(s, px) != MaskStatus::Ready || !px || px->r8.size() != static_cast<size_t>(s.w) * s.h) return false;
+            for (uint32_t y = 0; y < s.h; ++y) {
+                for (uint32_t x = 0; x < s.w; ++x) {
+                    if (px->r8[static_cast<size_t>(y) * s.w + x] != at(x, y)) return false;
+                }
+            }
+            return CheckPngImageData(MakePng(s), []() { return true; }) == MaskStatus::None; // and it can be cancelled
+        };
+        need(shows(black, [](uint32_t, uint32_t) { return 0u; }), "black_png");
+        need(shows(split, [](uint32_t x, uint32_t) { return 7u + x; }), "split_data");
+        need(shows(fixed, [](uint32_t x, uint32_t y) { return x % 6 * 40 + y; }), "fixed_huffman");
+        need(shows(dynamic, [](uint32_t x, uint32_t y) { return (x * x + 5 * y * y) % 3 * 51; }), "dynamic_huffman_adam7");
+    }
+    if (why.empty()) { // 5: premultiplied source: opacity counts once, not twice
+        uint8_t pm[8] = { 128, 128, 128, 128, 64, 64, 64, 64 };
+        ComPtr<IWICBitmap> bmp;
+        MaskPixels px;
+        const bool ok = SUCCEEDED(wic->CreateBitmapFromMemory(2, 1, GUID_WICPixelFormat32bppPRGBA, 8, 8, pm, bmp.GetAddressOf())) &&
+                        ConvertMaskSource(wic.Get(), bmp.Get(), {}, px) == MaskStatus::Ready &&
+                        px->r8 == std::vector<uint8_t>{ 128, 64 };
+        if (need(ok, "premultiplied")) ++valid;
+    }
+    const std::wstring longest = std::wstring(24, L'w') + std::wstring(24, L'W') + L".pNg";
+    const std::vector<uint8_t> one = GrayPng(3, 2, [](uint32_t x, uint32_t y) { return static_cast<uint8_t>(10 + 20 * x + 100 * y); });
+    if (why.empty()) { // 6: safe names of any case and length, sorted, found by any spelling
+        bool ok = f.Write(L"Zeta 2.PNG", one) && f.Write(L"alpha_1.png", one) && f.Write(longest, one) && f.Write(L"Beta-3.Png", one) &&
+                  f.Write(L"notes.txt", one) && f.Write(L"bad.name.png", one);
+        const MaskResult r = load(f.dir, LeafOf(L"ZETA 2.png"));
+        ok = ok && r.status == MaskStatus::Ready && r.pixels && r.pixels->r8 == std::vector<uint8_t>{ 10, 30, 50, 110, 130, 150 } &&
+             r.catalog && !r.catalog->truncated &&
+             r.catalog->leaves == std::vector<MaskLeaf>{ LeafOf(L"alpha_1.png"), LeafOf(L"Beta-3.Png"), LeafOf(longest), LeafOf(L"Zeta 2.PNG") };
+        ok = ok && load(f.dir, LeafOf(longest)).status == MaskStatus::Ready && load(f.dir, {}).status == MaskStatus::None;
+        ok = ok && !LeafOf(L"CONSOLE.png").empty() && !LeafOf(L"COM10.png").empty();
+        // Only the first 256 are offered, but a preset may name any of them.
+        MaskFolder many(L"mask_many");
+        for (int i = 0; ok && i < 258; ++i) {
+            wchar_t n[16]{};
+            std::swprintf(n, 16, L"m%03d.png", i);
+            ok = many.Write(n, i == 257 ? one : std::vector<uint8_t>{});
+        }
+        const MaskResult last = load(many.dir, LeafOf(L"m257.png"));
+        ok = ok && last.status == MaskStatus::Ready && last.catalog->truncated && last.catalog->leaves.size() == 256 &&
+             last.catalog->leaves.back() == LeafOf(L"m255.png");
+        // The folder is created only when asked, directly below an existing parent.
+        MaskFolder fresh(L"mask_new", false);
+        ok = ok && load(fresh.dir, {}).status == MaskStatus::Folder && load(fresh.dir, {}, true).status == MaskStatus::None;
+        fresh.root.dirs.push_back(L"masks");
+        ok = ok && load(fresh.dir + L"\\deeper\\masks", {}, true).status == MaskStatus::Folder &&
+             load(L"masks", {}, true).status == MaskStatus::Folder;
+        if (need(ok, "names_and_listing")) ++valid;
+    }
+
+    // Refused by name or handle: no byte of the file may be read.
+    auto unread = [&](auto&& action) {
+        const uint64_t before = MaskTestHooks::bytesRead.load();
+        const bool ok = action();
+        escaped += MaskTestHooks::bytesRead.load() - before;
+        return ok;
+    };
+    if (why.empty()) { // 1: names
+        const std::wstring_view bad[] = {
+            L"", L".png", L"a.jpg", L"a.pn", L"apng", L"a,png", L"a.png.exe", L"a.b.png", L"..png", L"..\\a.png", L"../a.png", L"a/b.png",
+            L"C:a.png", L"C:\\a.png", L"\\\\?\\a.png", L"a.png:s", L"a:s.png", L" a.png", L"a .png", L"a.png ", L"a.png.", L"\"a\".png",
+            L"a*.png", L"a?.png", L"a|b.png", L"a\x01.png", std::wstring_view(L"a\0.png", 6), std::wstring_view(L"a.png\0", 6),
+            std::wstring_view(L"\0a.png", 6), L"\x0430.png", L"a\xFF0E.png", L"a\xFF0Epng", L"CON.png", L"con.PNG", L"PRN.png", L"Aux.png",
+            L"NUL.png", L"COM0.png", L"com9.png", L"LPT0.png", L"lpt5.png", L"CONIN$.png", L"CONOUT$.png", L"COM\x00B9.png"
+        };
+        bool ok = true;
+        for (const std::wstring_view n : bad) {
+            MaskLeaf leaf = LeafOf(L"keep.png");
+            ok = ok && !TryMaskLeaf(n, leaf) && leaf.empty();
+        }
+        MaskLeaf leaf{};
+        ok = ok && !TryMaskLeaf(std::wstring(49, L'a') + L".png", leaf) && TryMaskLeaf(std::wstring(48, L'a') + L".png", leaf) && ValidStoredLeaf(leaf);
+        MaskLeaf open = leaf, tail = LeafOf(L"a.png");
+        open.bytes.fill('a');
+        tail.bytes[20] = 'x';
+        Settings forged{};
+        forged.uiMaskFile = tail;
+        ok = ok && !ValidStoredLeaf(open) && !ValidStoredLeaf(tail) && ValidStoredLeaf(MaskLeaf{}) && !forged.IsValid() &&
+             forged.Clamped().uiMaskFile.empty();
+        forged = {};
+        forged.invertMask = true;
+        ok = ok && !forged.IsValid() && !forged.Clamped().invertMask;
+        if (need(ok, "invalid_names")) ++rejected;
+    }
+    if (why.empty()) { // 2: a folder named like an image
+        const bool ok = unread([&] {
+            f.subdirs.push_back(f.PathOf(L"folder.png"));
+            const bool made = CreateDirectoryW(f.PathOf(L"folder.png").c_str(), nullptr) != FALSE;
+            const MaskResult r = load(f.dir, LeafOf(L"folder.png"));
+            return made && r.status == MaskStatus::Missing && !r.pixels && r.catalog && r.catalog->leaves.size() == 4;
+        });
+        if (need(ok, "directory_leaf")) ++rejected;
+    }
+    TempDir linkRoot(L"mask_link");
+    if (why.empty()) { // 3: the masks folder itself is a junction to a folder with a valid image
+        const bool ok = unread([&] {
+            const bool made = MakeJunction(linkRoot, L"masks", f.dir);
+            const MaskResult r = load(linkRoot.path + L"masks", LeafOf(L"alpha_1.png"), true);
+            return made && r.status == MaskStatus::Unsafe && !r.catalog && !r.pixels;
+        });
+        if (need(ok, "folder_junction")) ++rejected;
+    }
+    if (why.empty()) { // 4: the image is a link: junction, symbolic link where allowed, and by handle
+        const bool ok = unread([&] {
+            TempDir probe(L"mask_target");
+            f.subdirs.push_back(f.PathOf(L"link.png"));
+            TempDir inside(L"mask_holder"); // MakeJunction needs an owner; the finished junction is moved into the folder
+            const bool made = MakeJunction(inside, L"link.png", probe.path.substr(0, probe.path.size() - 1)) &&
+                   MoveFileExW((inside.path + L"link.png").c_str(), f.PathOf(L"link.png").c_str(), 0) != FALSE;
+            bool refused = made && load(f.dir, LeafOf(L"link.png")).status == MaskStatus::Unsafe;
+            if (CreateSymbolicLinkW(f.PathOf(L"sym.png").c_str(), f.PathOf(L"alpha_1.png").c_str(), SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE)) {
+                refused = refused && load(f.dir, LeafOf(L"sym.png")).status == MaskStatus::Unsafe;
+                DeleteFileW(f.PathOf(L"sym.png").c_str()); // the link this test just made, never its target
+            }
+            const uint32_t opens = MaskTestHooks::fileOpens.load();
+            MaskTestHooks::reportFileAsReparse.store(1);
+            const MaskResult byHandle = load(f.dir, LeafOf(L"alpha_1.png"));
+            MaskTestHooks::reportFileAsReparse.store(0);
+            return refused && byHandle.status == MaskStatus::Unsafe && !byHandle.pixels && MaskTestHooks::fileOpens.load() == opens + 1;
+        });
+        if (need(ok, "leaf_link")) ++rejected;
+    }
+    if (why.empty()) { // 5: a second name for a file outside the folder
+        const bool ok = unread([&] {
+            const std::wstring outside = f.root.path + L"outside.bin";
+            const bool made = f.WriteAt(outside, one) && CreateHardLinkW(f.PathOf(L"hard.png").c_str(), outside.c_str(), nullptr);
+            if (made) f.files.push_back({ f.PathOf(L"hard.png"), f.files.back().second });
+            const MaskResult r = load(f.dir, LeafOf(L"hard.png"));
+            return made && r.status == MaskStatus::Unsafe && !r.pixels;
+        });
+        if (need(ok, "hard_link")) ++rejected;
+    }
+    if (why.empty()) { // 6: missing, and held by another program
+        HANDLE held = CreateFileW(f.PathOf(L"alpha_1.png").c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        const bool ok = held != INVALID_HANDLE_VALUE && load(f.dir, LeafOf(L"nothing.png")).status == MaskStatus::Missing &&
+                        load(f.dir, LeafOf(L"alpha_1.png")).status == MaskStatus::ReadFailed;
+        if (held != INVALID_HANDLE_VALUE) CloseHandle(held);
+        if (need(ok && load(f.dir, LeafOf(L"alpha_1.png")).status == MaskStatus::Ready, "missing_or_locked")) ++rejected;
+    }
+    if (why.empty()) { // 7: empty and oversized files
+        bool ok = f.Write(L"empty.png", {}) && f.Write(L"huge.png", {});
+        HANDLE h = CreateFileW(f.PathOf(L"huge.png").c_str(), GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        LARGE_INTEGER end{};
+        end.QuadPart = static_cast<LONGLONG>(kMaxMaskFileBytes) + 1;
+        ok = ok && h != INVALID_HANDLE_VALUE && SetFilePointerEx(h, end, nullptr, FILE_BEGIN) && SetEndOfFile(h);
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        ok = ok && unread([&] {
+            return load(f.dir, LeafOf(L"empty.png")).status == MaskStatus::InvalidPng &&
+                   load(f.dir, LeafOf(L"huge.png")).status == MaskStatus::TooLarge;
+        });
+        ok = ok && MaskFileSizeOk(33'554'432ull) && !MaskFileSizeOk(33'554'433ull) && !MaskFileSizeOk(0) && MaskFileSizeOk(1);
+        if (need(ok, "file_size")) ++rejected;
+    }
+    auto structure = [](const std::vector<uint8_t>& png) {
+        uint32_t w = 0, h = 0;
+        return CheckPngStructure(png, w, h);
+    };
+    if (why.empty()) { // 8: dimensions, before any pixel buffer exists
+        PngSpec wide{};
+        wide.w = 8193;
+        wide.samples.assign(8193, 7);
+        PngSpec none{};
+        none.w = 0;
+        const bool ok = structure(MakePng(wide)) == MaskStatus::TooLarge && structure(MakePng(none)) == MaskStatus::InvalidPng &&
+                        MaskDimensionsOk(8192, 8192) && !MaskDimensionsOk(8193, 1) && !MaskDimensionsOk(1, 8193) &&
+                        !MaskDimensionsOk(0, 1) && !MaskDimensionsOk(65536, 65536) && !MaskDimensionsOk(0xFFFFFFFFu, 0xFFFFFFFFu);
+        if (need(ok, "dimensions")) ++rejected;
+    }
+    if (why.empty()) { // 9: other formats with a .png name
+        std::vector<uint8_t> bmp(70, 0);
+        bmp[0] = 'B'; bmp[1] = 'M';
+        const bool ok = f.Write(L"bitmap.png", bmp) && f.Write(L"photo.png", { 0xFF, 0xD8, 0xFF, 0xE0, 0, 16, 'J', 'F', 'I', 'F', 0 }) &&
+                        load(f.dir, LeafOf(L"bitmap.png")).status == MaskStatus::InvalidPng &&
+                        load(f.dir, LeafOf(L"photo.png")).status == MaskStatus::InvalidPng;
+        if (need(ok, "wrong_format")) ++rejected;
+    }
+    if (why.empty()) { // 10: damaged, cut short, animated, or followed by something else
+        std::vector<uint8_t> flipped = one, cut = one, longer = one, headless = one;
+        flipped[one.size() - 24] ^= 0x40;
+        cut.resize(one.size() - 12);
+        longer.push_back(0);
+        headless.erase(headless.begin() + 8, headless.begin() + 33);
+        PngSpec s{};
+        s.samples = { 9 };
+        PngSpec animated = s, gap = s, noPalette = s, badDepth = s;
+        animated.extraChunk = "acTL";
+        gap.split = gap.gap = true;
+        noPalette.colorType = 3;
+        badDepth.depth = 3;
+        bool ok = structure(one) == MaskStatus::None && structure(flipped) == MaskStatus::InvalidPng &&
+                        structure(cut) == MaskStatus::InvalidPng && structure(longer) == MaskStatus::InvalidPng &&
+                        structure(headless) == MaskStatus::InvalidPng && structure(MakePng(animated)) == MaskStatus::InvalidPng &&
+                        structure(MakePng(gap)) == MaskStatus::InvalidPng && structure(MakePng(noPalette)) == MaskStatus::InvalidPng &&
+                        structure(MakePng(badDepth)) == MaskStatus::InvalidPng;
+        need(ok, "damaged_png");
+        // The Windows codec may return blank pixels for a bad stream with intact chunk checksums, and
+        // inverted that would dim everything. Such a file must never get as far as pixels.
+        std::vector<std::vector<uint8_t>> streams;
+        for (int d = static_cast<int>(PngDamage::None) + 1; d < static_cast<int>(PngDamage::Count); ++d) {
+            s.damage = static_cast<PngDamage>(d);
+            streams.push_back(MakePng(s));
+        }
+        s.damage = PngDamage::None;
+        const std::vector<std::vector<uint8_t>> handmade = {
+            { 0x78, 0x01, 0x01, 0x02, 0x00, 0xFE, 0xFF, 0x00, 0x09, 0x00, 0x14, 0x00, 0x0A }, // complement of the length is off
+            { 0x78, 0x01, 0x04, 0x00, 0xFE, 0xFF, 0, 0, 0, 0 },                               // over-subscribed code
+            { 0x78, 0x01, 0x04, 0x00, 0x24, 0xE9, 0xFF, 0x6D, 0, 0, 0, 0 },                   // no code to end the block
+            { 0x78, 0x01, 0x04, 0x80, 0x49, 0x92, 0x24, 0x49, 0x92, 0x24, 0x0F, 0xB4, 0xFF, 0xFF, 0xC3, 0x84, 0, 0, 0, 0 }, // incomplete distances
+            { 0x78, 0x01, 0x0C, 0xC0, 0x81, 0, 0, 0, 0, 0, 0x90, 0xFF, 0x6B, 0x04, 0, 0, 0, 0, 0 } // reaches back before the start
+        };
+        for (const auto& z : handmade) {
+            s.zlib = z;
+            streams.push_back(MakePng(s));
+        }
+        for (size_t i = 0; ok && i < streams.size(); ++i) {
+            MaskPixels px;
+            wchar_t name[24]{};
+            std::swprintf(name, 24, L"damaged %02zu.png", i);
+            ok = structure(streams[i]) == MaskStatus::None && CheckPngImageData(streams[i], {}) == MaskStatus::InvalidPng &&
+                 DecodeMaskPng(wic.Get(), streams[i], {}, px) == MaskStatus::InvalidPng && !px && f.Write(name, streams[i]);
+            const MaskResult r = load(f.dir, LeafOf(name));
+            ok = ok && r.status == MaskStatus::InvalidPng && !r.pixels;
+        }
+        if (need(ok && streams.size() == 15, "damaged_stream")) ++rejected;
+    }
+    if (why.empty()) { // 11: changed while being read, or replaced between listing and opening
+        MaskTestHooks::changeTimeAfterRead.store(1);
+        bool ok = load(f.dir, LeafOf(L"alpha_1.png")).status == MaskStatus::ReadFailed;
+        MaskTestHooks::changeTimeAfterRead.store(0);
+        MaskSwap::path = f.PathOf(L"alpha_1.png");
+        MaskSwap::moved = f.root.path + L"moved.bin";
+        MaskSwap::data = GrayPng(3, 2, [](uint32_t, uint32_t) { return static_cast<uint8_t>(255); });
+        MaskSwap::folder = &f;
+        const FileIdentity original = f.files[1].second;
+        f.files.push_back({ MaskSwap::moved, original });
+        MaskTestHooks::beforeFileOpen.store(&MaskSwap::Run);
+        const uint32_t opens = MaskTestHooks::fileOpens.load();
+        ok = ok && unread([&] {
+            const MaskResult r = load(f.dir, LeafOf(L"alpha_1.png"));
+            return r.status == MaskStatus::ReadFailed && !r.pixels && MaskTestHooks::fileOpens.load() == opens + 1;
+        });
+        MaskTestHooks::beforeFileOpen.store(nullptr);
+        const MaskResult next = load(f.dir, LeafOf(L"alpha_1.png")); // a new request accepts the new file
+        ok = ok && next.status == MaskStatus::Ready && next.pixels->r8[0] == 255;
+        if (need(ok, "unstable_file")) ++rejected;
+    }
+    if (why.empty()) { // 12: codec and memory failures, and the worker around them
+        MaskTestHooks::failDecoder.store(1);
+        bool ok = load(f.dir, LeafOf(L"Beta-3.Png")).status == MaskStatus::NoMemory;
+        MaskTestHooks::failStripAlloc.store(1);
+        const MaskResult strip = load(f.dir, LeafOf(L"Beta-3.Png"));
+        ok = ok && strip.status == MaskStatus::NoMemory && !strip.pixels && strip.catalog;
+        MaskWorker worker(f.dir);
+        auto ask = [&](uint64_t serial) {
+            MaskResult r;
+            const double end = QpcNowMs() + 3000.0;
+            if (!worker.Submit({ serial, LeafOf(L"Beta-3.Png"), false })) return r;
+            while (!worker.TryTake(r) && QpcNowMs() < end) Sleep(1);
+            return r;
+        };
+        MaskTestHooks::failComInit.store(1);
+        ok = ok && !worker.Submit({ 1, {}, false }) && worker.Start() && ask(2).status == MaskStatus::WorkerFailed;
+        const MaskResult good = ask(3);
+        ok = ok && good.serial == 3 && good.status == MaskStatus::Ready && good.pixels;
+        worker.SignalStop();
+        ok = ok && WaitForSingleObject(worker.ThreadHandle(), 3000) == WAIT_OBJECT_0 && !worker.Submit({ 4, {}, false });
+        if (need(ok, "codec_failure")) ++rejected;
+    }
+    need(escaped == 0, "refused_file_was_read");
+    const bool ok = why.empty() && valid == 6 && rejected == 12;
+    char mj[256]{};
+    if (ok) {
+        std::snprintf(mj, sizeof(mj),
+                      "{\"validGroups\":%u,\"rejectedGroups\":%u,\"gray\":%d,\"red\":%d,\"green\":%d,\"blue\":%d,\"halfAlpha\":%d,\"transparent\":%d,\"escapedReads\":%llu}",
+                      valid, rejected, gray, red, green, blue, half, transparent, static_cast<unsigned long long>(escaped));
+    }
+    tt.Check(kName, ok, ok ? 1.0 : 0.0, 1.0, why, mj);
+}
+
+// Offscreen frames with a mask of known bytes.
+struct MaskPipe : OffscreenPipe {
+    MaskFrameState mask{};
+    Settings settings{};
+    std::vector<float> nits; // RGB, row-major
+
+    MaskPipe() {
+        settings.rcas = settings.deband = false;
+        settings.uiMaskFile = LeafOf(L"test.png");
+    }
+    void SetMask(uint32_t mw, uint32_t mh, std::vector<uint8_t> bytes) {
+        auto m = std::make_shared<DecodedMask>();
+        m->width = mw;
+        m->height = mh;
+        m->r8 = std::move(bytes);
+        mask.leaf = settings.uiMaskFile;
+        mask.pixels = std::move(m);
+        ++mask.contentId;
+        ++mask.revision;
+    }
+    void SetFlat(uint8_t v) { SetMask(1, 1, { v }); }
+    FrameRunParams MaskParams() {
+        pipe.SyncMask(mask);
+        FrameRunParams fp = Params(settings);
+        fp.maskContentId = mask.contentId;
+        fp.maskOverlay = mask.overlay;
+        fp.resetPrevStateBuffer = true;
+        return fp;
+    }
+    bool Read(std::vector<uint16_t>& px) {
+        uint32_t rw = 0, rh = 0;
+        return pipe.ReadbackTexture(tex.Get(), px, rw, rh) && rw == w && rh == h;
+    }
+    bool Draw(const FrameRunParams& fp) {
+        std::vector<uint16_t> px;
+        if (!Run(fp) || !Read(px)) return false;
+        nits.resize(static_cast<size_t>(w) * h * 3);
+        for (size_t i = 0; i < static_cast<size_t>(w) * h; ++i) {
+            for (size_t c = 0; c < 3; ++c) nits[i * 3 + c] = 80.0f * XMConvertHalfToFloat(px[i * 4 + c]);
+        }
+        return true;
+    }
+    bool Draw() { return Draw(MaskParams()); }
+    float At(uint32_t x, uint32_t y, uint32_t c = 0) const { return nits[(static_cast<size_t>(y) * w + x) * 3 + c]; }
+};
+
+double RefRolloff(double x, double M) {
+    const double a = 0.75 * M;
+    if (x <= a) return x;
+    const double R = M - a;
+    const double u = R / (1.5 * (x - a));
+    return a + R / (1.5 * u + ((u < 80.0) ? std::exp2(-u) : 0.0));
+}
+
+double RefMasked(double x, double s, double M = 203.0) { return (1.0 - s) * x + s * RefRolloff(x, M); }
+
+void TestMaskGpuRolloff(ID3D11Device* dev, ID3D11DeviceContext* ctx, TestTracker& tt) {
+    std::string why;
+    std::wstring err;
+    auto need = [&why](bool cond, const char* what) {
+        if (!cond && why.empty()) why = what;
+        return why.empty();
+    };
+    auto close = [](double got, double want, double tol) { return std::isfinite(got) && got > 0.0 && std::abs(got - want) <= tol; };
+    const double P = 1207.0, full = RefMasked(P, 1.0);
+    float fullN = 0, grayN = 0, bothN = 0, invN = 0, offN = 0;
+    double belowDelta = 1.0;
+    uint32_t uvGroups = 0;
+    bool fallbackOk = false;
+    MaskPipe p;
+    need(p.Init(dev, ctx, 64, 64, err) && p.UploadCode(255, err) && p.pipe.MaskFallbackReady(), "init");
+    auto flat = [&](uint8_t v, bool invert) {
+        p.settings.invertMask = invert;
+        p.SetFlat(v);
+        return p.Draw() ? p.At(32, 32) : -1.0f;
+    };
+    if (why.empty()) {
+        fullN = flat(255, false);
+        need(p.pipe.TestMaskSlotUnbound() && p.pipe.DrawnMaskId() == p.mask.contentId, "bindings");
+        grayN = flat(128, false);
+        invN = flat(128, true);
+        need(close(fullN, full, 0.75) && close(grayN, RefMasked(P, 128 / 255.0), 0.75) && close(invN, RefMasked(P, 127 / 255.0), 0.75), "coverage");
+        need(close(flat(0, false), P, 0.75) && close(flat(255, true), P, 0.75) && close(flat(0, true), full, 0.75), "endpoints");
+    }
+    if (why.empty()) { // borders and PNG overlap: the stronger one, limited once
+        p.settings.marginDimmer = true;
+        p.settings.top = 0.1796875f;
+        p.settings.marginFeather = 0.125f;
+        p.settings.bottom = p.settings.left = p.settings.right = 0.0f;
+        bothN = -1.0f;
+        p.settings.invertMask = false;
+        p.SetFlat(128);
+        if (need(p.Draw(), "both_draw")) bothN = p.At(32, 7);
+        const double once = RefMasked(P, 0.5);
+        const double multiplied = RefMasked(P, 0.5 * 128 / 255.0), added = full, twice = RefMasked(once, 128 / 255.0);
+        need(close(bothN, RefMasked(P, 128 / 255.0), 0.75) && std::abs(bothN - multiplied) > 5.0 && std::abs(bothN - added) > 5.0 &&
+             std::abs(bothN - twice) > 5.0, "overlap");
+        p.SetFlat(64);
+        need(p.Draw() && close(p.At(32, 7), once, 0.75) && close(p.At(32, 0), full, 0.75) &&
+             close(p.At(32, 40), RefMasked(P, 64 / 255.0), 0.75), "stronger_edge");
+        p.settings.localHighlights = true; // the limit still applies to what local highlights leave
+        need(p.Draw() && p.At(32, 0) > 150.0f && p.At(32, 0) < 203.0f, "hans_edge");
+        p.SetFlat(255);
+        need(p.Draw() && p.At(32, 40) > 150.0f && p.At(32, 40) < 203.0f, "hans_mask");
+        p.settings.localHighlights = p.settings.marginDimmer = false;
+    }
+    if (why.empty()) { // no matching mask on the GPU: no effect, whatever the invert setting says
+        p.settings.invertMask = true;
+        p.SetFlat(255);
+        FrameRunParams fp = p.MaskParams();
+        fp.maskContentId += 1;
+        need(p.Draw(fp) && p.pipe.DrawnMaskId() == 0, "stale_draw");
+        offN = p.At(32, 32);
+        fp = p.MaskParams();
+        fp.settings.uiMaskFile = LeafOf(L"other.png");
+        need(p.Draw(fp) && close(p.At(32, 32), P, 0.75), "other_file");
+        fp = p.MaskParams();
+        fp.settings.uiMaskFile = {}; // invert without a file
+        need(p.Draw(fp) && close(p.At(32, 32), P, 0.75) && close(offN, P, 0.75), "forged_invert");
+        p.pipe.TestForgeMaskInvert(true); // the shader itself must ignore the bit too
+        need(p.Draw(fp) && close(p.At(32, 32), P, 0.75), "forged_invert_bit");
+        p.pipe.TestForgeMaskInvert(false);
+        MaskFrameState empty = p.mask;
+        empty.pixels.reset();
+        ++empty.contentId;
+        p.pipe.SyncMask(empty);
+        fp.settings.uiMaskFile = p.settings.uiMaskFile;
+        fp.maskContentId = empty.contentId;
+        need(p.Draw(fp) && close(p.At(32, 32), P, 0.75), "no_pixels");
+        p.settings.invertMask = false;
+        p.settings.marginWhiteNits = 1207.0f;
+        need(p.Draw() && close(p.At(32, 32), P, 0.75), "limit_at_peak");
+        p.settings.marginWhiteNits = 203.0f;
+    }
+    if (why.empty()) { // dark content is untouched, and color ratios survive the limit
+        need(p.UploadCode(64, err) && p.Draw(), "dark");
+        const std::vector<float> with = p.nits;
+        FrameRunParams fp = p.MaskParams();
+        fp.maskContentId = 0;
+        need(p.Draw(fp), "dark_ref");
+        belowDelta = 0.0;
+        for (size_t i = 0; i < with.size(); ++i) belowDelta = std::max(belowDelta, std::abs(static_cast<double>(with[i]) - p.nits[i]));
+        need(belowDelta == 0.0 && with[0] > 1.0f, "below_knee");
+
+        std::vector<HALF> px(64 * 64 * 4, XMConvertFloatToHalf(1.0f));
+        for (size_t i = 0; i < 64 * 64; ++i) {
+            px[i * 4 + 1] = TruncHalf(std::pow(200 / 255.0, 2.2));
+            px[i * 4 + 2] = TruncHalf(std::pow(150 / 255.0, 2.2));
+        }
+        need(p.pipe.UploadRawPixels(px.data(), 64 * 8, 64, 64, err) && p.Draw(fp), "color_ref");
+        const float r0 = p.At(9, 9, 0), g0 = p.At(9, 9, 1), b0 = p.At(9, 9, 2);
+        need(p.Draw() && p.At(9, 9, 0) < 0.8f * r0 && std::abs(p.At(9, 9, 1) / p.At(9, 9, 0) - g0 / r0) < 0.004f &&
+             std::abs(p.At(9, 9, 2) / p.At(9, 9, 0) - b0 / r0) < 0.004f, "color_ratio");
+    }
+    // UV: aligned, enlarged at an odd size, and stretched to another shape.
+    auto uvCheck = [&](uint32_t w, uint32_t h, uint32_t mw, uint32_t mh, const std::vector<uint8_t>& bytes, double tol) {
+        MaskPipe q;
+        if (!q.Init(dev, ctx, w, h, err) || !q.UploadCode(255, err)) return false;
+        q.SetMask(mw, mh, bytes);
+        if (!q.Draw()) return false;
+        auto texel = [&](int x, int y) {
+            x = std::clamp(x, 0, static_cast<int>(mw) - 1);
+            y = std::clamp(y, 0, static_cast<int>(mh) - 1);
+            return bytes[static_cast<size_t>(y) * mw + static_cast<size_t>(x)] / 255.0;
+        };
+        bool ok = q.pipe.FailureCount() == 0;
+        for (uint32_t y = 0; ok && y < h; ++y) {
+            for (uint32_t x = 0; ok && x < w; ++x) {
+                const double u = (x + 0.5) / w * mw - 0.5, v = (y + 0.5) / h * mh - 0.5;
+                const int x0 = static_cast<int>(std::floor(u)), y0 = static_cast<int>(std::floor(v));
+                const double fx = u - x0, fy = v - y0;
+                const double s = (1 - fy) * ((1 - fx) * texel(x0, y0) + fx * texel(x0 + 1, y0)) +
+                                 fy * ((1 - fx) * texel(x0, y0 + 1) + fx * texel(x0 + 1, y0 + 1));
+                ok = close(q.At(x, y), RefMasked(P, s), tol);
+            }
+        }
+        return ok;
+    };
+    if (why.empty()) {
+        std::vector<uint8_t> aligned(64 * 64);
+        for (uint32_t i = 0; i < 64 * 64; ++i) aligned[i] = static_cast<uint8_t>((i % 64) * 3 + (i / 64));
+        aligned[0] = 255; aligned[63] = 10; aligned[63 * 64] = 90; aligned[64 * 64 - 1] = 200;
+        if (need(uvCheck(64, 64, 64, 64, aligned, 0.75), "uv_aligned")) ++uvGroups;
+        // Bilinear weights have 8 fractional bits, so interpolated samples get a little more room.
+        if (need(uvCheck(65, 33, 2, 2, { 0, 255, 128, 32 }, 6.0), "uv_ramp")) ++uvGroups;
+        std::vector<uint8_t> shape;
+        for (uint32_t i = 0; i < 30; ++i) shape.push_back(static_cast<uint8_t>((i * 83 + 17) & 255));
+        if (need(uvCheck(64, 64, 10, 3, shape, 6.0), "uv_aspect")) ++uvGroups;
+    }
+    if (why.empty()) { // one upload per image; a failed one is neither retried nor drawn
+        need(p.UploadCode(255, err), "white");
+        p.settings.invertMask = false;
+        p.SetFlat(255);
+        need(p.Draw(), "upload_base");
+        const uint64_t uploads = p.pipe.MaskUploads();
+        p.settings.invertMask = true;
+        bool ok = p.Draw();
+        p.settings.invertMask = false;
+        p.settings.marginWhiteNits = 300.0f;
+        p.mask.overlay = true;
+        ++p.mask.revision;
+        ok = ok && p.Draw();
+        p.mask.overlay = false;
+        p.settings.marginWhiteNits = 203.0f;
+        ComPtr<ID3D11Texture2D> smallTex;
+        ComPtr<ID3D11RenderTargetView> smallRtv;
+        ok = ok && MakeRgba16fTex(dev, 48, 24, smallTex, smallRtv);
+        p.tex = smallTex; p.rtv = smallRtv; p.w = 48; p.h = 24;
+        ok = ok && p.UploadCode(255, err) && p.Draw() && close(p.At(20, 10), full, 0.75);
+        need(ok && p.pipe.MaskUploads() == uploads, "extra_uploads");
+        for (const bool view : { false, true }) {
+            p.settings.invertMask = true; // would light the whole screen if the failure were ignored
+            p.SetFlat(0);
+            if (view) p.pipe.TestFailNextMaskView();
+            else p.pipe.TestFailNextMaskTexture();
+            const uint64_t injected = p.pipe.InjectedFailureCount();
+            ok = ok && p.Draw() && p.pipe.MaskUploadFailed() && close(p.At(20, 10), P, 0.75) && p.Draw() &&
+                 p.pipe.InjectedFailureCount() == injected + 1 && p.pipe.MaskUploads() == uploads + (view ? 1 : 0);
+            ++p.mask.contentId;
+            ok = ok && p.Draw() && !p.pipe.MaskUploadFailed() && close(p.At(20, 10), full, 0.75);
+        }
+        p.settings.invertMask = false;
+        for (const uint32_t wide : { kMaxMaskAxis + 1, kMaxMaskAxis }) { // the pipeline keeps the file limits too
+            const bool over = wide > kMaxMaskAxis;
+            const uint64_t before = p.pipe.MaskUploads();
+            p.SetMask(wide, 1, std::vector<uint8_t>(wide, 255));
+            ok = ok && p.Draw() && p.pipe.MaskUploadFailed() == over && p.pipe.MaskUploads() == before + (over ? 0 : 1) &&
+                 (p.pipe.DrawnMaskId() == 0) == over && close(p.At(20, 10), over ? P : full, 0.75);
+        }
+        MaskPipe bare; // a device without even the 1x1 fallback
+        bare.pipe.TestFailMaskFallback();
+        ok = ok && bare.Init(dev, ctx, 64, 64, err) && !bare.pipe.MaskFallbackReady() && bare.UploadCode(255, err);
+        bare.SetFlat(255);
+        ok = ok && bare.Draw() && bare.pipe.MaskUploadFailed() && close(bare.At(5, 5), P, 0.75) && bare.pipe.FailureCount() == 0;
+        fallbackOk = need(ok, "fallback");
+        tt.AddPipeline(bare.pipe, "mask fallback");
+    }
+    tt.AddPipeline(p.pipe, "mask rolloff");
+    const bool ok = why.empty() && uvGroups == 3 && fallbackOk;
+    char mj[320]{};
+    if (ok) {
+        std::snprintf(mj, sizeof(mj),
+                      "{\"fullNits\":%.4f,\"grayNits\":%.4f,\"bothNits\":%.4f,\"invertedNits\":%.4f,\"inactiveNits\":%.4f,\"belowKneeDelta\":%.4f,\"uvGroups\":%u,\"fallbackOk\":%d}",
+                      fullN, grayN, bothN, invN, offN, belowDelta, uvGroups, fallbackOk ? 1 : 0);
+    }
+    tt.Check("ui_mask_gpu_rolloff", ok, ok ? 1.0 : 0.0, 1.0, why, mj);
+}
+
+// ============================================================================
+// RenoFX ITM. CPU double reference, written from the published formulas and independent of shaders.hlsl.
+// ============================================================================
+using Rgb = std::array<double, 3>;
+constexpr double kItmFrom709[3][3] = {
+    { 0.661046094, 0.268235362, 0.070718544 }, { 0.072510637, 0.917026049, 0.010463314 }, { 0.021325392, 0.089591028, 0.889083580 }
+};
+constexpr double kItmTo709[3][3] = {
+    { 1.565554472, -0.446280922, -0.119273550 }, { -0.123504301, 1.126943255, -0.003438953 }, { -0.025105835, -0.102855222, 1.127961057 }
+};
+constexpr double kTargetFrom709[3][3][3] = { // Rec.709, Display P3, BT.2020
+    { { 1.0, 0.0, 0.0 }, { 0.0, 1.0, 0.0 }, { 0.0, 0.0, 1.0 } },
+    { { 0.8224619687, 0.1775380313, 0.0 }, { 0.0331941989, 0.9668058011, 0.0 }, { 0.0170826307, 0.0723974407, 0.9105199286 } },
+    { { 0.6274038959, 0.3292830384, 0.0433130657 }, { 0.0690972894, 0.9195403951, 0.0113623156 }, { 0.0163914389, 0.0880133079, 0.8955952532 } }
+};
+
+constexpr double kOklabLmsFrom709[3][3] = {
+    { 0.4122214708, 0.5363325363, 0.0514459929 }, { 0.2119034982, 0.6806995451, 0.1073969566 }, { 0.0883024619, 0.2817188376, 0.6299787005 }
+};
+constexpr double kOklabFromLms[3][3] = {
+    { 0.2104542553, 0.7936177850, -0.0040720468 }, { 1.9779984951, -2.4285922050, 0.4505937099 }, { 0.0259040371, 0.7827717662, -0.8086757660 }
+};
+
+double RefYf(const Rgb& c) { return 0.220118 * c[0] + 0.692514 * c[1] + 0.087368 * c[2]; }
+double RefY709(const Rgb& c) { return 0.2126390059 * c[0] + 0.7151686788 * c[1] + 0.0721923154 * c[2]; }
+
+double RefRenoTransition(double t) {
+    if (t <= 0.0) return 0.0;
+    if (t >= 1.0) return 1.0;
+    return 1.0 / (1.0 + std::exp2(std::clamp((1.0 - 2.0 * t) / (t * (1.0 - t)), -500.0, 500.0)));
+}
+
+double RefRenoCurve(double x, double mult, double start, double ramp) {
+    if (x <= start || mult <= 1.0) return x;
+    if (x >= 1.0) return x * mult;
+    const double r = 1.0 - start, L = mult - start, u = (x - start) / r;
+    const double onset = RefRenoTransition(std::min(4.0 * u, 1.0));
+    return start + r * u / std::max(1.0 - (1.0 - r / L) * std::pow(u, 1.0 / ramp) * onset, r / L);
+}
+
+double RefRenoUnitLimit(double d) {
+    const double k = 16.0, zero = 1.0 - std::log2(1.0 + std::exp2(k)) / k;
+    return (1.0 - std::log2(1.0 + std::exp2(k * (1.0 - d))) / k - zero) / (1.0 - zero); // doubles need no Taylor branch
+}
+
+// Linear Rec.709 result relative to Normal White.
+Rgb RefRenoColor(const Rgb& src, double mult, double start, double ramp, double gamutExp, int target, double avail) {
+    auto lift = [&](double x) { return x + (RefRenoCurve(x, mult, start, ramp) - x) * avail; };
+    Rgb itm = Mul3(kItmFrom709, src);
+    for (double& x : itm) x = lift(std::max(x, 0.0));
+    Rgb boosted = Mul3(kItmTo709, itm);
+    const double y = RefYf(src);
+    if (y <= 1e-6) return src;
+    Rgb ref = src, delta{};
+    for (int i = 0; i < 3; ++i) { ref[i] *= lift(y) / y; delta[i] = boosted[i] - ref[i]; }
+    const Rgb origin = Mul3(kTargetFrom709[target], ref), d = Mul3(kTargetFrom709[target], delta);
+    const double eps = std::max({ origin[0], origin[1], origin[2], 1e-6 }) * 1e-5;
+    double demand = 0.0;
+    for (int i = 0; i < 3; ++i) demand = std::max(demand, -d[i] / (std::max(origin[i], 0.0) + eps));
+    if (demand > 0.0) {
+        const double keep = RefRenoUnitLimit(demand) / demand;
+        for (int i = 0; i < 3; ++i) boosted[i] = ref[i] + delta[i] * keep;
+    }
+    const double ratio = RefYf(boosted) / y, stops = std::log2(std::max(ratio, 1.0));
+    const double w = gamutExp / (1.0 + 0.35 * stops * stops);
+    for (int i = 0; i < 3; ++i) boosted[i] = src[i] * ratio + (boosted[i] - src[i] * ratio) * w;
+    return boosted;
+}
+
+bool CheckRenoFxPresets(std::string& why) {
+    auto fail = [&why](const char* what) { why = what; return false; };
+    std::wstring err;
+    auto parses = [&](const std::string& text, Settings& out) { return !text.empty() && ProfileStore::ParseJsonStrict(text, out, err); };
+    auto swapped = [](std::string text, const std::string& from, const std::string& to) {
+        const size_t at = text.find(from);
+        return at == std::string::npos ? std::string{} : text.replace(at, from.size(), to);
+    };
+
+    Settings reno{};
+    reno.toneCurve = ToneCurve::RenoFX;
+    reno.renofxStart = 0.3075f;
+    reno.renofxRamp = 2.3625f;
+    reno.renofxGamutExp = 0.0125f;
+    const std::string json = ProfileStore::SerializeJson(reno);
+    Settings back{};
+    if (!parses(json, back) || !back.PersistedEquals(reno) || json.find("\"version\": 4,") == std::string::npos ||
+        json.find("\"toneCurve\": \"renofx\"") == std::string::npos ||
+        ProfileStore::SerializeJson(Settings{}).find("\"toneCurve\": \"smoothPQ\"") == std::string::npos) return fail("preset_round_trip");
+    for (const auto& [start, ramp, boost] : { std::array<float, 3>{ 0.05f, 0.25f, 0.0f }, { 0.60f, 4.0f, 1.0f } }) {
+        Settings edge = reno, got{};
+        edge.renofxStart = start; edge.renofxRamp = ramp; edge.renofxGamutExp = boost;
+        if (!edge.IsValid() || !parses(ProfileStore::SerializeJson(edge), got) || !got.PersistedEquals(edge)) return fail("preset_edges");
+    }
+
+    // Files from before this curve: its sliders come back at their factory values, whatever was set.
+    Settings plain{};
+    plain.toneCurve = ToneCurve::Rational;
+    plain.renofxStart = 0.5f; plain.renofxRamp = 3.0f; plain.renofxGamutExp = 0.2f; // must not survive in an old file
+    const std::string v3 = AsV3Fixture(ProfileStore::SerializeJson(plain));
+    auto older = [&](const std::string& text, const char* firstNewer, const char* from, const char* to) {
+        const size_t at = text.find(std::string(",\n  \"") + firstNewer + "\"");
+        return at == std::string::npos ? std::string{} : swapped(text.substr(0, at) + "\n}\n", from, to);
+    };
+    const std::string v2 = older(v3, "aplFloor", "\"version\": 3", "\"version\": 2");
+    const std::string v1 = older(v2, "analysisOverlay", "\"version\": 2", "\"version\": 1");
+    if (!AsV3Fixture(json).empty() || v3.find("renofx") != std::string::npos) return fail("fixture");
+    for (const std::string& text : { v1, v2, v3 }) {
+        Settings got = reno;
+        if (!parses(text, got) || got.toneCurve != ToneCurve::Rational || got.renofxStart != 0.15f || got.renofxRamp != 1.0f ||
+            got.renofxGamutExp != 0.75f) return fail("preset_legacy_defaults");
+        // Older versions never knew the curve or its sliders.
+        for (const std::string& bad : { swapped(text, "\"rational\"", "\"renofx\""),
+                                        swapped(text, "\n}\n", ",\n  \"renofxStart\": 0.15\n}\n"),
+                                        swapped(text, "\n}\n", ",\n  \"renofxStart\": 0.15,\n  \"renofxRamp\": 1,\n  \"renofxGamutExp\": 0.75\n}\n") }) {
+            got = reno;
+            if (bad.empty() || parses(bad, got) || !got.PersistedEquals(reno)) return fail("preset_legacy_accepted");
+        }
+    }
+    // Version 4 needs all three, as numbers in range, and a known curve.
+    const std::string rows[3] = { "  \"renofxStart\": 0.3075,\n", "  \"renofxRamp\": 2.3625,\n", "  \"renofxGamutExp\": 0.0125,\n" };
+    std::vector<std::string> bad = { swapped(json, "\"renofx\"", "\"RenoFX\""), swapped(json, "\"renofx\"", "2"), swapped(json, "\"renofx\"", "\"renofxItm\"") };
+    for (const std::string& row : rows) {
+        bad.push_back(swapped(json, row, ""));
+        bad.push_back(swapped(json, row, row + row));
+        const size_t colon = row.find(": ") + 2;
+        for (const char* value : { "\"0.3\"", "null", "true", "-0.01", "4.01" }) bad.push_back(swapped(json, row, row.substr(0, colon) + value + ",\n"));
+    }
+    bad.push_back(swapped(json, rows[0], "  \"renofxStart\": 0.0499,\n"));
+    bad.push_back(swapped(json, rows[0], "  \"renofxStart\": 0.601,\n"));
+    bad.push_back(swapped(json, rows[1], "  \"renofxRamp\": 0.249,\n"));
+    bad.push_back(swapped(json, rows[2], "  \"renofxGamutExp\": 1.001,\n"));
+    for (const std::string& text : bad) {
+        Settings got = reno;
+        if (text.empty() || parses(text, got) || !got.PersistedEquals(reno)) return fail("preset_bad_accepted");
+    }
+
+    // Every rule that looks at settings knows the new fields.
+    const float nan = std::numeric_limits<float>::quiet_NaN();
+    struct FieldCase { float Settings::* field; float lo, hi, factory; };
+    for (const FieldCase& c : { FieldCase{ &Settings::renofxStart, 0.05f, 0.60f, 0.15f }, FieldCase{ &Settings::renofxRamp, 0.25f, 4.0f, 1.0f },
+                                FieldCase{ &Settings::renofxGamutExp, 0.0f, 1.0f, 0.75f } }) {
+        Settings s{};
+        if (s.*c.field != c.factory) return fail("factory_value");
+        for (const auto& [in, out] : { std::pair<float, float>{ c.lo - 0.01f, c.lo }, { c.hi + 0.01f, c.hi }, { nan, c.factory } }) {
+            s.*c.field = in;
+            if (s.IsValid() || s.Clamped().*c.field != out) return fail("range");
+        }
+        s.*c.field = c.hi;
+        if (!s.IsValid() || s.ColorEquals(Settings{}) || s.PersistedEquals(Settings{})) return fail("equality");
+        for (int i = 0; i < 3; ++i) {
+            Settings started = s;
+            started.toneCurve = ToneCurve::RenoFX;
+            if (UiRenderer::ActiveStarterIndex(started) != -1) return fail("starter_marker");
+            started.ApplyDisplayStarter(static_cast<DisplayStarter>(i));
+            if (started.*c.field != c.factory || started.toneCurve != ToneCurve::SmoothPQ ||
+                UiRenderer::ActiveStarterIndex(started) != i) return fail("starter_reset");
+        }
+    }
+    Settings unknown{};
+    unknown.toneCurve = static_cast<ToneCurve>(3);
+    if (unknown.IsValid()) return fail("unknown_curve");
+    FrameRunParams fp{};
+    fp.width = fp.height = 4;
+    fp.settings = reno;
+    const FrameCB cb = GpuPipeline::BuildFrameCB(fp, 1);
+    return (cb.curve == 2u && cb.renofxStart == 0.3075f && cb.renofxRamp == 2.3625f && cb.renofxGamutExp == 0.0125f) || fail("constants");
+}
+
+void TestRenoFxItm(ID3D11Device* dev, ID3D11DeviceContext* ctx, TestTracker& tt) {
+    std::string why;
+    std::wstring err;
+    auto need = [&why](bool cond, const char* what) {
+        if (!cond && why.empty()) why = what;
+        return why.empty();
+    };
+    const double W = 203.0, P = 1207.0, mult = P / W;
+    const HALF one = XMConvertFloatToHalf(1.0f);
+    double neutralMaxErr = 1e9, belowStartDelta = 1e9, colorMaxErr = 1e9;
+    double redNits = 0, redStandardNits = 0, redNoBoostNits = 0, blueP3Nits = 0, blue2020Nits = 0;
+    uint32_t samples = 0, oogCount = 0;
+    bool hansLocalOk = false, maskOk = false;
+
+    auto base = [](MaskPipe& p) {
+        p.settings.toneCurve = ToneCurve::RenoFX;
+        p.settings.uiMaskFile = {};
+    };
+    auto at = [](const MaskPipe& p, size_t i) { return Rgb{ p.nits[i * 3], p.nits[i * 3 + 1], p.nits[i * 3 + 2] }; };
+
+    // Grays: every code against the reference, and exactly the unexpanded picture below the start.
+    {
+        MaskPipe p;
+        base(p);
+        need(p.Init(dev, ctx, 256, 1, err) && p.UploadCode(-1, err), "neutral_init");
+        struct NeutralCase { float start, ramp, targetGamma; SourceEotf source; uint32_t below; };
+        double worst = 0.0, delta = 0.0;
+        for (const NeutralCase& c : { NeutralCase{ 0.15f, 1.0f, 2.2f, SourceEotf::Gamma22, 108 }, NeutralCase{ 0.53f, 4.0f, 2.2f, SourceEotf::Gamma22, 192 },
+                                      NeutralCase{ 0.05f, 0.25f, 2.4f, SourceEotf::Gamma22, 0 }, NeutralCase{ 0.15f, 1.0f, 2.6f, SourceEotf::Gamma24, 0 },
+                                      NeutralCase{ 0.60f, 4.0f, 2.0f, SourceEotf::Srgb, 0 } }) {
+            if (!why.empty()) break;
+            p.settings.renofxStart = c.start;
+            p.settings.renofxRamp = c.ramp;
+            p.settings.targetGamma = c.targetGamma;
+            p.settings.sourceEotf = c.source;
+            FrameRunParams fp = p.MaskParams();
+            if (!need(p.Draw(fp), "neutral_draw")) break;
+            const std::vector<float> lifted = p.nits;
+            fp.effectivePeakCap = static_cast<float>(W); // peak == Normal White: nothing to expand
+            if (!need(p.Draw(fp), "neutral_flat_draw")) break;
+            uint32_t below = 0;
+            double last = -1.0;
+            const int eotf = static_cast<int>(c.source);
+            for (uint32_t v = 0; v < 256; ++v) {
+                const double x = std::pow(RefDecode(v / 255.0, eotf), c.targetGamma / (c.source == SourceEotf::Gamma24 ? 2.4 : 2.2));
+                const double got = lifted[v * 3];
+                if (lifted[v * 3] != lifted[v * 3 + 1] || lifted[v * 3] != lifted[v * 3 + 2] || got <= last) need(false, "neutral_gray_or_order");
+                last = got;
+                worst = std::max(worst, std::abs(got - W * RefRenoCurve(x, mult, c.start, c.ramp)));
+                worst = std::max(worst, std::abs(p.nits[v * 3] - W * x));
+                if (x <= c.start) {
+                    ++below;
+                    delta = std::max(delta, std::abs(got - p.nits[v * 3]));
+                }
+            }
+            need(c.below == 0 ? below > 0 : below == c.below, "below_start_codes");
+            need(lifted[255 * 3] == 1206.875f, "white_is_peak");
+        }
+        neutralMaxErr = worst;
+        belowStartDelta = delta;
+        need(neutralMaxErr <= 0.75, "neutral_reference");
+        need(belowStartDelta == 0.0, "below_start");
+        tt.AddPipeline(p.pipe, "renofx neutral");
+    }
+
+    // Colors: the whole 17^3 cube in every Color Range.
+    if (why.empty()) {
+        const uint32_t w = 289, h = 17;
+        MaskPipe p;
+        base(p);
+        std::vector<HALF> px(static_cast<size_t>(w) * h * 4, one);
+        std::vector<Rgb> lin(static_cast<size_t>(w) * h);
+        auto code = [](size_t i) { return std::min(255.0, std::round(static_cast<double>(i) * 255.0 / 16.0)); };
+        for (size_t i = 0; i < lin.size(); ++i) {
+            lin[i] = { std::pow(code(i % 17) / 255.0, 2.2), std::pow(code(i / 17 % 17) / 255.0, 2.2), std::pow(code(i / 289) / 255.0, 2.2) };
+            for (size_t c = 0; c < 3; ++c) px[i * 4 + c] = TruncHalf(lin[i][c]);
+        }
+        need(p.Init(dev, ctx, w, h, err) && p.pipe.UploadRawPixels(px.data(), w * 8, w, h, err), "color_init");
+        const size_t red = 16, blue = 16 * 289;
+        struct ColorCase { float start, ramp, boost, saturation, highlightSat; bool exact; };
+        double worst = 0.0;
+        for (const ColorCase& c : { ColorCase{ 0.15f, 1.0f, 0.0f, 1.0f, 0.0f, true }, ColorCase{ 0.15f, 1.0f, 0.75f, 1.0f, 0.0f, true },
+                                    ColorCase{ 0.15f, 1.0f, 1.0f, 1.0f, 0.0f, true }, ColorCase{ 0.05f, 4.0f, 1.0f, 1.0f, 0.0f, true },
+                                    ColorCase{ 0.53f, 0.25f, 1.0f, 1.0f, 0.0f, true }, ColorCase{ 0.05f, 4.0f, 1.0f, 1.5f, 0.40f, false },
+                                    ColorCase{ 0.15f, 1.0f, 0.75f, 0.6f, 0.0f, false }, ColorCase{ 0.15f, 1.0f, 0.75f, 1.0f, 0.10f, false } }) {
+            for (int target = 0; target < 3 && why.empty(); ++target) {
+                p.settings.renofxStart = c.start;
+                p.settings.renofxRamp = c.ramp;
+                p.settings.renofxGamutExp = c.boost;
+                p.settings.saturation = c.saturation;
+                p.settings.highlightSat = c.highlightSat;
+                p.settings.gamutTarget = static_cast<GamutTarget>(target);
+                if (!need(p.Draw(), "color_draw")) break;
+                for (size_t i = 0; i < lin.size(); ++i) {
+                    const Rgb got = at(p, i), inTarget = Mul3(kTargetFrom709[target], got);
+                    if (lin[i][0] == lin[i][1] && lin[i][1] == lin[i][2]) continue;
+                    ++samples;
+                    // FP16 keeps 11 significant bits of each Rec.709 channel; nothing beyond that is allowed.
+                    const double tol = 1e-3 * std::max({ std::abs(got[0]), std::abs(got[1]), std::abs(got[2]) }) + 1e-6;
+                    bool inside = std::isfinite(got[0]) && std::isfinite(got[1]) && std::isfinite(got[2]);
+                    for (const double v : inTarget) inside = inside && v >= -tol && v <= P + tol;
+                    if (c.boost == 0.0f) for (const double v : got) inside = inside && v >= -tol; // brightness only
+                    if (!inside) ++oogCount;
+                    if (!c.exact) continue;
+                    const Rgb want = RefRenoColor(lin[i], mult, c.start, c.ramp, c.boost, target, 1.0);
+                    for (size_t k = 0; k < 3; ++k) worst = std::max(worst, std::abs(got[k] - W * want[k]));
+                }
+                if (c.start == 0.15f && c.saturation == 1.0f && c.highlightSat == 0.0f) {
+                    const double r = RefY709(at(p, red)), b = RefY709(at(p, blue));
+                    if (c.boost == 0.75f && target == 0) redStandardNits = r;
+                    if (c.boost == 0.75f && target == 1) { redNits = r; blueP3Nits = b; }
+                    if (c.boost == 0.75f && target == 2) blue2020Nits = b;
+                    if (c.boost == 0.0f && target == 1) redNoBoostNits = r;
+                }
+            }
+        }
+        colorMaxErr = worst;
+        need(samples == 8u * 3u * 4896u, "color_samples");
+        need(oogCount == 0, "out_of_gamut");
+        need(colorMaxErr <= 1.5, "color_reference");
+        need(redNits > 60.0 && std::abs(redStandardNits - 43.4) < 1.0 && std::abs(redNoBoostNits - redNits) < 1.5, "red");
+        need(blue2020Nits > blueP3Nits + 10.0, "blue_color_range");
+        tt.AddPipeline(p.pipe, "renofx color");
+    }
+
+    // Highlight Color Boost leaves every pixel up to Normal White alone, and still works above it.
+    if (why.empty()) {
+        std::vector<std::array<int, 3>> codes = { { 0, 0, 255 }, { 255, 0, 0 }, { 0, 160, 0 } };
+        for (const int b : { 96, 160, 224, 255 }) {
+            for (const int g : { 0, 1, 2, 4, 8, 15 }) for (const int r : { 0, 1, 2, 4, 8, 15 }) codes.push_back({ r, g, b });
+        }
+        const size_t bright = codes.size(); // from here on: brighter than Normal White
+        for (const auto& c : { std::array<int, 3>{ 255, 220, 120 }, { 120, 255, 180 }, { 0, 255, 0 }, { 255, 220, 0 } }) codes.push_back(c);
+        const uint32_t n = static_cast<uint32_t>(codes.size());
+        std::vector<HALF> px(static_cast<size_t>(n) * 4, one);
+        std::vector<Rgb> lin(n);
+        for (size_t i = 0; i < n; ++i) {
+            for (size_t c = 0; c < 3; ++c) {
+                lin[i][c] = std::pow(codes[i][c] / 255.0, 2.2);
+                px[i * 4 + c] = TruncHalf(lin[i][c]);
+            }
+        }
+        auto chroma = [](const Rgb& c) { // OKLab
+            Rgb lms = Mul3(kOklabLmsFrom709, c);
+            for (double& x : lms) x = std::cbrt(std::max(x, 0.0));
+            const Rgb lab = Mul3(kOklabFromLms, lms);
+            return std::hypot(lab[1], lab[2]);
+        };
+        MaskPipe p;
+        base(p);
+        p.settings.renofxStart = 0.15f;
+        p.settings.renofxRamp = 1.0f;
+        p.settings.targetGamma = 2.2f;
+        p.settings.sourceEotf = SourceEotf::Gamma22;
+        p.settings.saturation = 1.0f;
+        need(p.Init(dev, ctx, n, 1, err) && p.pipe.UploadRawPixels(px.data(), n * 8, n, 1, err), "highlight_color_init");
+        for (const float boost : { 0.0f, 0.75f, 1.0f }) {
+            for (int target = 0; target < 3 && why.empty(); ++target) {
+                p.settings.renofxGamutExp = boost;
+                p.settings.gamutTarget = static_cast<GamutTarget>(target);
+                std::vector<float> off;
+                for (const float highlightSat : { 0.0f, 0.01f, 0.10f }) {
+                    p.settings.highlightSat = highlightSat;
+                    if (!need(p.Draw(), "highlight_color_draw")) break;
+                    if (highlightSat == 0.0f) off = p.nits;
+                    // The nits hold the stored FP16 values exactly, so equal bytes here are equal bytes on screen.
+                    need(std::memcmp(p.nits.data(), off.data(), bright * 3 * sizeof(float)) == 0, "highlight_color_below_white");
+                    const Rgb blue = at(p, 0);
+                    if (target == 0) need(std::abs(blue[0]) < 1e-3 && std::abs(blue[1]) < 1e-3 && blue[2] == 202.96875, "highlight_color_blue");
+                    double lowest[2] = {}; // most negative Rec.709 channel, below and above Normal White
+                    for (size_t i = 0; i < n; ++i) {
+                        const bool above = i >= bright;
+                        const Rgb got = at(p, i), inTarget = Mul3(kTargetFrom709[target], got);
+                        const Rgb want = RefRenoColor(lin[i], mult, 0.15, 1.0, boost, target, 1.0);
+                        need((RefYf(want) > 1.0) == above, "highlight_color_brightness");
+                        const double tol = 1e-3 * std::max({ std::abs(got[0]), std::abs(got[1]), std::abs(got[2]) }) + 1e-6;
+                        for (size_t c = 0; c < 3; ++c) {
+                            need(inTarget[c] >= -tol && inTarget[c] <= P + tol, "highlight_color_out_of_gamut");
+                            if (!above || highlightSat == 0.0f) need(std::abs(got[c] - W * want[c]) <= 1.5, "highlight_color_reference");
+                            lowest[above] = std::min(lowest[above], got[c]);
+                        }
+                    }
+                    // Colors outside Rec.709 stay signed in the wider ranges.
+                    if (target > 0 && boost > 0.0f) need(lowest[0] < -1.0 && lowest[1] < -1.0, "highlight_color_signed");
+                    if (highlightSat != 0.10f) continue;
+                    for (const size_t i : { bright, bright + 1 }) {
+                        const Rgb plain{ off[i * 3], off[i * 3 + 1], off[i * 3 + 2] }, got = at(p, i);
+                        const double moved = std::max({ std::abs(got[0] - plain[0]), std::abs(got[1] - plain[1]), std::abs(got[2] - plain[2]) });
+                        need(moved > 5.0 && chroma(got) > 1.02 * chroma(plain), "highlight_color_no_effect");
+                    }
+                }
+            }
+        }
+        tt.AddPipeline(p.pipe, "renofx highlight color");
+    }
+
+    // Smart Local Highlights: read the share left at each pixel from the PQ Quartic picture, whose reference
+    // is known, and expect RenoFX ITM to blend by that same share.
+    if (why.empty()) {
+        const uint32_t n = 256;
+        MaskPipe p;
+        base(p);
+        p.settings.localHighlights = true;
+        p.settings.emissiveLift = 0.0f;
+        std::vector<HALF> px(static_cast<size_t>(n) * n * 4, one);
+        const std::array<std::array<int, 3>, 4> tiles = { { { 255, 255, 255 }, { 240, 240, 240 }, { 255, 220, 60 }, { 24, 24, 24 } } };
+        for (uint32_t y = 0; y < n; ++y) {
+            for (uint32_t x = 0; x < n; ++x) {
+                const auto& t = tiles[(y / 128) * 2 + x / 128];
+                for (size_t c = 0; c < 3; ++c) px[(static_cast<size_t>(y) * n + x) * 4 + c] = TruncHalf(std::pow(t[c] / 255.0, 2.2));
+            }
+        }
+        bool ok = p.Init(dev, ctx, n, n, err) && p.pipe.UploadRawPixels(px.data(), n * 8, n, n, err);
+        ok = ok && p.Draw();
+        const std::vector<float> reno = p.nits;
+        p.settings.toneCurve = ToneCurve::SmoothPQ;
+        ok = ok && p.Draw();
+        for (int t = 0; ok && t < 3; ++t) {
+            const size_t i = static_cast<size_t>((t / 2) * 128 + 64) * n + (t % 2) * 128 + 64;
+            Rgb lin{};
+            for (size_t c = 0; c < 3; ++c) lin[c] = std::pow(tiles[t][c] / 255.0, 2.2);
+            const double y = std::min(RefYf(lin), 1.0), tone = p.nits[i * 3] / lin[0] * y;
+            double lo = 0.0, hi = 1.0;
+            for (int k = 0; k < 50; ++k) {
+                const double mid = 0.5 * (lo + hi);
+                (RefToneNits(y, W, W + (P - W) * mid, 0, 0, 2.2, 0.70, 2.0) < tone ? lo : hi) = mid;
+            }
+            const Rgb want = (t < 2) ? Rgb{} : RefRenoColor(lin, mult, 0.15, 1.0, 0.75, 1, lo);
+            const double gray = y + (RefRenoCurve(y, mult, 0.15, 1.0) - y) * lo;
+            ok = lo > 0.05 && lo < 0.95;
+            for (size_t c = 0; c < 3; ++c) ok = ok && std::abs(reno[i * 3 + c] - W * (t < 2 ? gray : want[c])) <= 2.5;
+            if (t == 0) ok = ok && std::abs(reno[i * 3] - p.nits[i * 3]) <= 0.75; // white lands on the same local peak
+        }
+        hansLocalOk = need(ok, "local_highlights");
+        tt.AddPipeline(p.pipe, "renofx local highlights");
+    }
+
+    // The UI mask and the dimmed edges still hold bright content down.
+    if (why.empty()) {
+        MaskPipe p;
+        base(p);
+        p.settings.uiMaskFile = LeafOf(L"test.png");
+        auto near1 = [](double got, double want) { return std::abs(got - want) <= 0.75; };
+        bool ok = p.Init(dev, ctx, 64, 64, err) && p.UploadCode(255, err);
+        p.SetFlat(255);
+        ok = ok && p.Draw() && near1(p.At(32, 32), RefMasked(P, 1.0));
+        p.SetFlat(128);
+        ok = ok && p.Draw() && near1(p.At(32, 32), RefMasked(P, 128 / 255.0));
+        p.SetFlat(0);
+        p.settings.marginDimmer = true;
+        p.settings.top = 0.25f;
+        p.settings.bottom = p.settings.left = p.settings.right = 0.0f;
+        ok = ok && p.Draw() && near1(p.At(32, 0), RefMasked(P, 1.0)) && near1(p.At(32, 40), P);
+        std::vector<HALF> px(64 * 64 * 4, one); // a bright color keeps its ratios under the limit
+        for (size_t i = 0; i < 64 * 64; ++i) {
+            px[i * 4 + 1] = TruncHalf(std::pow(220 / 255.0, 2.2));
+            px[i * 4 + 2] = TruncHalf(std::pow(60 / 255.0, 2.2));
+        }
+        ok = ok && p.pipe.UploadRawPixels(px.data(), 64 * 8, 64, 64, err) && p.Draw();
+        if (ok) {
+            const Rgb dim = at(p, 32), open = at(p, 40 * 64 + 32);
+            const Rgb dim2020 = Mul3(kTargetFrom709[2], dim), open2020 = Mul3(kTargetFrom709[2], open);
+            const double x = std::max({ open2020[0], open2020[1], open2020[2] });
+            ok = x > 400.0 && near1(std::max({ dim2020[0], dim2020[1], dim2020[2] }), RefRolloff(x, W)) &&
+                 std::abs(dim[1] / dim[0] - open[1] / open[0]) < 0.004;
+        }
+        maskOk = need(ok, "mask_limit");
+        tt.AddPipeline(p.pipe, "renofx mask");
+    }
+
+    std::string presetWhy;
+    const bool presetOk = CheckRenoFxPresets(presetWhy);
+    need(presetOk, presetWhy.c_str());
+
+    const bool ok = why.empty() && hansLocalOk && maskOk && presetOk;
+    char mj[512]{};
+    std::snprintf(mj, sizeof(mj),
+                  "{\"neutralMaxErr\":%.6f,\"belowStartDelta\":%.6f,\"redNits\":%.4f,\"redStandardNits\":%.4f,\"redNoBoostNits\":%.4f,"
+                  "\"blueP3Nits\":%.4f,\"blue2020Nits\":%.4f,\"colorMaxErr\":%.6f,\"samples\":%u,\"oogCount\":%u,"
+                  "\"hansLocalOk\":%d,\"maskOk\":%d,\"presetOk\":%d}",
+                  neutralMaxErr, belowStartDelta, redNits, redStandardNits, redNoBoostNits, blueP3Nits, blue2020Nits, colorMaxErr,
+                  samples, oogCount, hansLocalOk ? 1 : 0, maskOk ? 1 : 0, presetOk ? 1 : 0);
+    if (!ok) { why += " "; why += mj; }
+    tt.Check("renofx_itm_curve_and_gamut", ok, ok ? 1.0 : 0.0, 1.0, why, ok ? mj : "");
+}
+
+void TestMaskPreviewAndShots(ID3D11Device* dev, ID3D11DeviceContext* ctx, TestTracker& tt) {
+    std::string why;
+    std::wstring err;
+    auto need = [&why](bool cond, const char* what) {
+        if (!cond && why.empty()) why = what;
+        return why.empty();
+    };
+    constexpr uint32_t W = 256, H = 144, px0 = 200, py0 = 20; // the probe is outside every panel
+    uint32_t routes = 0;
+    uint64_t cleanDiff = 0, includedDiff = 0, meterDiff = 0, rawDiff = 0, bypassDiff = 0;
+    float tint[3]{};
+    using Pixels = std::vector<uint16_t>;
+    auto diff = [](const Pixels& a, const uint16_t* b) {
+        uint64_t n = 0;
+        for (size_t i = 0; i < a.size(); i += 4) n += std::memcmp(a.data() + i, b + i, 4 * sizeof(uint16_t)) != 0 ? 1 : 0;
+        return n;
+    };
+    auto nitsAt = [](const Pixels& p, uint32_t x, uint32_t y, int c) {
+        return 80.0f * XMConvertHalfToFloat(p[(static_cast<size_t>(y) * W + x) * 4 + static_cast<size_t>(c)]);
+    };
+    struct Shot { Pixels screen; ShotSurfaces surfaces; };
+
+    MaskPipe p;
+    need(p.Init(dev, ctx, W, H, err), "init");
+    auto shoot = [&](bool include, Shot& out) {
+        FrameRunParams fp = p.MaskParams();
+        fp.captureShot = true;
+        fp.shotIncludeHud = include;
+        fp.shotWantBefore = true;
+        PipelineRunResult rr{};
+        out = {};
+        return p.Run(fp, &rr) && rr.shotQueued && p.Read(out.screen) && p.pipe.PollShot(out.surfaces, true) == ShotPoll::Ready &&
+               out.surfaces.after && out.surfaces.before;
+    };
+    struct Meters { LiliumMetrics m{}; std::vector<uint32_t> wave, cie; };
+    auto meters = [&](Meters& out) {
+        std::vector<AnalysisSample> samples;
+        p.pipe.PollAnalysisStaging(samples, true);
+        if (samples.empty()) return false;
+        out.m = samples.back().metrics;
+        return p.pipe.ReadbackUintTexture(p.pipe.WaveTexture(), out.wave) && p.pipe.ReadbackUintTexture(p.pipe.CieTexture(), out.cie);
+    };
+
+    const double dim = RefMasked(1207.0, 1.0);
+    Pixels raw, directNormal, directTinted;
+    for (const bool analysis : { false, true }) {
+        for (const bool include : { false, true }) {
+            if (!why.empty()) break;
+            p.settings.analysisOverlay = analysis;
+            p.settings.invertMask = false;
+            p.settings.preview = DebugMode::Off;
+            need(p.UploadCode(255, err), "white");
+            uint32_t rw = 0, rh = 0;
+            p.SetFlat(255);
+            p.mask.overlay = false;
+            Shot normal, seen;
+            Meters metersNormal, metersSeen, metersPlain;
+            need(shoot(false, normal) && p.pipe.ReadbackRaw(raw, rw, rh), "normal");
+            if (analysis) need(meters(metersNormal), "normal_meters");
+            p.mask.overlay = true;
+            need(shoot(include, seen), "preview");
+            if (analysis) need(meters(metersSeen), "preview_meters");
+            if (!why.empty()) break;
+            if (include) includedDiff += diff(seen.screen, seen.surfaces.after.get());
+            else cleanDiff += diff(Pixels(normal.surfaces.after.get(), normal.surfaces.after.get() + raw.size()), seen.surfaces.after.get());
+            rawDiff += diff(raw, seen.surfaces.before.get()) + diff(raw, normal.surfaces.before.get());
+            if (!analysis) {
+                directNormal = normal.screen;
+                directTinted = seen.screen;
+                need(diff(normal.screen, normal.surfaces.after.get()) == 0, "direct_clean");
+            } else {
+                need(diff(directNormal, normal.surfaces.after.get()) == 0, "analysis_clean");
+                // Same measurement with and without the view; a different one without the mask.
+                meterDiff += std::memcmp(&metersNormal.m, &metersSeen.m, sizeof(LiliumMetrics)) != 0 ? 1 : 0;
+                for (size_t i = 0; i < metersNormal.wave.size(); ++i) meterDiff += metersNormal.wave[i] != metersSeen.wave[i] ? 1 : 0;
+                for (size_t i = 0; i < metersNormal.cie.size(); ++i) meterDiff += metersNormal.cie[i] != metersSeen.cie[i] ? 1 : 0;
+                FrameRunParams plain = p.MaskParams();
+                plain.maskContentId = 0;
+                need(p.Run(plain) && meters(metersPlain) && metersPlain.m.maxCll > 1200.0f && metersSeen.m.maxCll < 203.0f &&
+                     metersPlain.wave != metersSeen.wave, "meters_ignore_mask");
+                // Panels are drawn over the cyan, not under it.
+                const AnalysisCB acb = GpuPipeline::BuildAnalysisCB(W, H, p.settings);
+                const auto wx = static_cast<uint32_t>(acb.waveRect[0] + 40), wy = static_cast<uint32_t>(acb.waveRect[1] + 3);
+                need(nitsAt(seen.screen, wx, wy, 1) < 0.5f * nitsAt(seen.screen, px0, py0, 1), "panel_under_tint");
+            }
+            for (int c = 0; c < 3; ++c) tint[c] = nitsAt(seen.screen, px0, py0, c);
+            const double wantR = 0.45 * dim, wantGB = 0.45 * dim + 0.55 * 203.0;
+            if (need(std::abs(tint[0] - wantR) <= 0.5 && std::abs(tint[1] - wantGB) <= 0.5 && std::abs(tint[2] - wantGB) <= 0.5, "tint")) ++routes;
+        }
+    }
+    auto draw = [&](Pixels& out) { return p.Run(p.MaskParams()) && p.Read(out); };
+    for (const bool analysis : { false, true }) {
+        if (!why.empty()) break;
+        // Panels off, so whole frames can be compared between the two paths.
+        p.settings.analysisOverlay = analysis;
+        p.settings.showMetricsHud = p.settings.showWaveform = p.settings.showCie = false;
+        Pixels a, b, plain;
+        FrameRunParams none = p.MaskParams();
+        none.maskContentId = 0;
+        need(p.Run(none) && p.Read(plain), "unmasked");
+        p.mask.overlay = true;
+        p.SetFlat(0);
+        need(draw(a) && a == plain, "zero_coverage_tinted");
+        p.settings.invertMask = true;
+        need(draw(a) && a == directTinted, "inverted_tint");
+        p.settings.invertMask = false;
+        p.SetFlat(255);
+        // The view sits on top of any saved one and leaves it as it was.
+        for (const DebugMode view : { DebugMode::Split, DebugMode::Heatmap, DebugMode::Gate, DebugMode::Gamut, DebugMode::Clip }) {
+            p.settings.preview = view;
+            p.mask.overlay = true;
+            need(draw(a) && a == directTinted, "override");
+            p.mask.overlay = false;
+            need(draw(a) && a != directTinted, "restore");
+            FrameRunParams bare = p.MaskParams();
+            bare.maskContentId = 0;
+            need(p.Run(bare) && p.Read(b), "view_unmasked");
+            if (view == DebugMode::Gate) need(a == b, "gate_changed");
+            else need(a != b, "view_ignores_mask");
+        }
+        p.settings.preview = DebugMode::Split;
+        p.settings.split = 128.5f / 256.0f;
+        need(draw(a) && std::abs(nitsAt(a, 40, 30, 0) - 203.0f) < 0.5f && std::abs(nitsAt(a, 128, 30, 0) - 100.0f) < 0.1f &&
+             std::abs(nitsAt(a, 220, 30, 0) - dim) < 0.75, "split");
+        Shot split;
+        need(shoot(false, split) && diff(directNormal, split.surfaces.after.get()) == 0, "split_clean_shot");
+        p.settings.preview = DebugMode::Off;
+        p.settings.split = 0.5f;
+        // Dither: the clean picture is the same with and without the view, and the view itself has none.
+        p.settings.outputDither = true;
+        Shot plainShot, viewShot;
+        need(shoot(false, plainShot), "dither_normal");
+        p.mask.overlay = true;
+        need(shoot(false, viewShot) && viewShot.screen == directTinted &&
+             diff(Pixels(plainShot.surfaces.after.get(), plainShot.surfaces.after.get() + raw.size()), viewShot.surfaces.after.get()) == 0,
+             "dither_clean_shot");
+        if (!analysis) need(diff(plainShot.screen, viewShot.surfaces.after.get()) == 0 && plainShot.screen != directNormal, "dither_direct");
+        p.settings.outputDither = false;
+        p.settings.showMetricsHud = p.settings.showWaveform = p.settings.showCie = true;
+
+        // Safety bypass: sanitized raw, whatever mask, borders, view or panels are on.
+        std::vector<HALF> hot(static_cast<size_t>(W) * H * 4, XMConvertFloatToHalf(3.0f));
+        for (size_t i = 0; i < static_cast<size_t>(W) * H; ++i) hot[i * 4 + 3] = XMConvertFloatToHalf(1.0f);
+        Pixels want(hot.begin(), hot.end());
+        hot[0] = 0x7E00u;                    // NaN
+        hot[4 * (W + 7) + 1] = 0x7C00u;      // +Inf
+        for (const size_t bad : { size_t{ 0 }, size_t{ W + 7 } }) want[bad * 4] = want[bad * 4 + 1] = want[bad * 4 + 2] = 0;
+        p.settings.marginDimmer = true;
+        need(p.pipe.UploadRawPixels(hot.data(), W * 8, W, H, err), "hot");
+        Shot bypass;
+        if (need(shoot(true, bypass), "bypass")) bypassDiff += diff(want, bypass.screen.data()) + diff(want, bypass.surfaces.after.get());
+        p.settings.marginDimmer = false;
+        need(p.UploadCode(255, err), "white_again");
+        p.mask.overlay = false;
+    }
+    if (why.empty()) { // constants that cannot be restored end the frame: no substitute picture is saved
+        p.settings.analysisOverlay = true;
+        p.mask.overlay = true;
+        FrameRunParams fp = p.MaskParams();
+        fp.captureShot = true;
+        PipelineRunResult rr{};
+        p.pipe.TestFailNextCompositeUpload();
+        need(!p.Run(fp, &rr) && !rr.shotQueued && !p.pipe.ShotPending(), "restore_failure");
+        std::vector<AnalysisSample> drop;
+        p.pipe.PollAnalysisStaging(drop, true);
+    }
+    need(cleanDiff + includedDiff + meterDiff + rawDiff + bypassDiff == 0, "pixel_mismatch");
+    tt.AddPipeline(p.pipe, "mask preview");
+    const bool ok = why.empty() && routes == 4;
+    char mj[320]{};
+    if (ok) {
+        std::snprintf(mj, sizeof(mj),
+                      "{\"routes\":%u,\"cleanDiff\":%llu,\"includedDiff\":%llu,\"meterDiff\":%llu,\"rawDiff\":%llu,\"bypassDiff\":%llu,\"tintR\":%.4f,\"tintG\":%.4f,\"tintB\":%.4f}",
+                      routes, static_cast<unsigned long long>(cleanDiff), static_cast<unsigned long long>(includedDiff),
+                      static_cast<unsigned long long>(meterDiff), static_cast<unsigned long long>(rawDiff),
+                      static_cast<unsigned long long>(bypassDiff), tint[0], tint[1], tint[2]);
+    } else if (why == "pixel_mismatch") {
+        why += " clean=" + std::to_string(cleanDiff) + " included=" + std::to_string(includedDiff) + " meter=" + std::to_string(meterDiff) +
+               " raw=" + std::to_string(rawDiff) + " bypass=" + std::to_string(bypassDiff);
+    }
+    tt.Check("ui_mask_preview_and_shots", ok, ok ? 1.0 : 0.0, 1.0, why, mj);
+}
+
+bool ReadAll(const std::wstring& path, std::string& out) {
+    out.clear();
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    char buf[8192]{};
+    DWORD got = 0;
+    const bool ok = ReadFile(h, buf, sizeof(buf), &got, nullptr) != FALSE;
+    out.assign(buf, got);
+    CloseHandle(h);
+    return ok;
+}
+
+void TestMaskPresetV4(TestTracker& tt) {
+    std::string why;
+    std::wstring err;
+    auto need = [&why](bool cond, const char* what) {
+        if (!cond && why.empty()) why = what;
+        return why.empty();
+    };
+    uint32_t legacy = 0, rejectedGroups = 0, starters = 0;
+    bool roundTrip = false, missingRetained = false, baselineOk = false, privateDefault = false;
+    const MaskLeaf a = LeafOf(L"a mask.png"), b = LeafOf(L"b.png"), gone = LeafOf(L"gone.png");
+
+    Settings masked{};
+    masked.uiMaskFile = a;
+    masked.invertMask = true;
+    masked.marginWhiteNits = 333.0f;
+    const std::string json = ProfileStore::SerializeJson(masked);
+    const std::string v3 = AsV3Fixture(json);
+    auto parses = [&](const std::string& text, Settings& out) { return ProfileStore::ParseJsonStrict(text, out, err); };
+    auto swapped = [](std::string text, const std::string& from, const std::string& to) {
+        const size_t at = text.find(from);
+        return at == std::string::npos ? std::string{} : text.replace(at, from.size(), to);
+    };
+    auto cutFrom = [](const std::string& text, const char* key) {
+        const size_t at = text.find(std::string(",\n  \"") + key + "\"");
+        return at == std::string::npos ? std::string{} : text.substr(0, at) + "\n}\n";
+    };
+    {
+        Settings back = masked, plain = masked;
+        roundTrip = json.find("  \"uiMaskFile\": \"a mask.png\",\n  \"invertMask\": true\n}\n") != std::string::npos &&
+                    json.find("\"version\": 4,") != std::string::npos && parses(json, back) && back.PersistedEquals(masked) &&
+                    parses(ProfileStore::SerializeJson(Settings{}), plain) && plain.PersistedEquals(Settings{});
+        Settings bad = masked;
+        bad.uiMaskFile.bytes[50] = 'x';
+        roundTrip = roundTrip && ProfileStore::SerializeJson(bad).empty() && !masked.ColorEquals([&] {
+            Settings c = masked;
+            c.paperWhiteNits = 100.0f;
+            return c;
+        }()) && masked.ColorEquals(Settings{}) && masked.Flags() == Settings{}.Flags();
+        need(roundTrip, "round_trip");
+        // Older files mean "no mask", whatever was selected before.
+        const std::string v2 = swapped(cutFrom(v3, "aplFloor"), "\"version\": 3", "\"version\": 2");
+        const std::string v1 = swapped(cutFrom(v2, "analysisOverlay"), "\"version\": 2", "\"version\": 1");
+        for (const std::string& old : { v1, v2, v3 }) {
+            Settings s = masked;
+            if (!old.empty() && parses(old, s) && s.uiMaskFile.empty() && !s.invertMask && s.marginWhiteNits == 333.0f) ++legacy;
+        }
+        need(legacy == 3, "legacy_versions");
+    }
+    {
+        const std::string file = "  \"uiMaskFile\": \"a mask.png\",\n", inv = ",\n  \"invertMask\": true", name = "\"a mask.png\"";
+        const std::vector<std::vector<std::string>> groups = {
+            { swapped(json, file, "") },
+            { swapped(json, inv, "") },
+            { swapped(json, name, "5"), swapped(json, name, "null"), swapped(json, name, "true"), swapped(json, "\"invertMask\": true", "\"invertMask\": 1"),
+              swapped(json, "\"invertMask\": true", "\"invertMask\": \"true\"") },
+            { swapped(json, name, "\"a\\u0000.png\""), swapped(json, name, "\"a.png\\u0000\""), swapped(json, name, "\"\\u0000\""), swapped(json, name, "\"..\\\\a.png\""),
+              swapped(json, name, "\"C:\\\\a.png\""), swapped(json, name, "\"masks/a.png\""), swapped(json, name, "\"CON.png\""), swapped(json, name, "\"a.jpg\""),
+              swapped(json, name, "\"\\u0430.png\""), swapped(json, name, "\"" + std::string(49, 'a') + ".png\"") },
+            { swapped(json, name, "\"\"") },
+            { swapped(json, file, file + file), swapped(json, inv, inv + inv), swapped(json, inv, inv + ",\n  \"maskPath\": \"x\"") },
+            { swapped(json, "\"version\": 4", "\"version\": 5"), swapped(json, "\"version\": 4", "\"version\": 3"), swapped(json, "\"version\": 4", "\"version\": 2"),
+              swapped(v3, "\"version\": 3", "\"version\": 4"), swapped(swapped(json, file, ""), "\"version\": 4", "\"version\": 3") },
+            { swapped(json, "\"preview\": \"off\"", "\"preview\": \"mask\"") }
+        };
+        for (const auto& group : groups) {
+            bool all = true;
+            for (const std::string& text : group) {
+                Settings s = masked;
+                all = all && !text.empty() && !parses(text, s) && s.PersistedEquals(masked); // and nothing was half applied
+            }
+            if (all) ++rejectedGroups;
+        }
+        need(rejectedGroups == 8, "invalid_presets");
+    }
+    for (int i = 0; i < 3; ++i) {
+        const auto starter = static_cast<DisplayStarter>(i);
+        Settings with = masked, without{};
+        with.paperWhiteNits = without.paperWhiteNits = 165.0f;
+        with.ApplyDisplayStarter(starter);
+        without.ApplyDisplayStarter(starter);
+        const Settings order = with;
+        if (with.uiMaskFile == a && with.invertMask && with.marginWhiteNits == 333.0f && with.paperWhiteNits == 165.0f &&
+            with.displayPeakNits == masked.displayPeakNits && with.marginDimmer == (i == 0) &&
+            without.marginWhiteNits == (i == 0 ? 165.0f : 203.0f) && UiRenderer::ActiveStarterIndex(order) == i) ++starters;
+    }
+    need(starters == 3, "starters");
+
+    // A real host with private preset and mask folders.
+    TempDir presets(L"mask_presets");
+    MaskFolder masks(L"mask_host");
+    const auto flat = [](uint8_t v) { return GrayPng(4, 2, [v](uint32_t, uint32_t) { return v; }); };
+    need(!presets.path.empty() && masks.Write(L"a mask.png", flat(200)) && masks.Write(L"b.png", flat(100)), "fixtures");
+    const std::wstring folder = presets.path.empty() ? L"" : presets.path.substr(0, presets.path.size() - 1);
+    auto writePreset = [&](const wchar_t* leaf, const std::string& text) {
+        HANDLE h = CreateFileW((presets.path + leaf).c_str(), GENERIC_WRITE | FILE_READ_ATTRIBUTES, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return false;
+        presets.Own(leaf, CaptureFileIdentity(h));
+        DWORD wr = 0;
+        const bool ok = WriteFile(h, text.data(), static_cast<DWORD>(text.size()), &wr, nullptr) && wr == text.size();
+        CloseHandle(h);
+        return ok;
+    };
+    if (why.empty()) {
+        struct HookReset { ~HookReset() { ProfileTestHooks::failWrite.store(0); MaskTestHooks::workerBarrier.store(nullptr); } } hookReset;
+        auto sh = std::make_shared<AppSharedState>();
+        sh->testPresetsDir = folder;
+        sh->enableMaskIo = true;
+        sh->testMasksDir = masks.dir;
+        HostAudit audit{ tt, sh, "mask presets" };
+        OverlayHost h(sh);
+        need(h.Init(false), "host_init");
+        auto snap = [&]() {
+            std::lock_guard<std::mutex> lock(sh->mutex);
+            return sh->uiStatus;
+        };
+        auto until = [&](auto&& pred) {
+            const double end = QpcNowMs() + 3000.0;
+            while (!pred(snap()) && QpcNowMs() < end) { h.Tick(); Sleep(1); }
+            return pred(snap());
+        };
+        auto idle = [&](MaskStatus want) {
+            return until([want](const UiStatusSnapshot& u) { return u.maskStatus == want && !u.maskRefreshing; });
+        };
+        auto rev = [&]() {
+            std::lock_guard<std::mutex> lock(sh->mutex);
+            return sh->presetBaselineRevision;
+        };
+        auto advances = [&](uint64_t by, auto&& change) { const uint64_t was = rev(); change(); return rev() == was + by; };
+        auto listSerial = [&]() { const auto c = snap().maskCatalog; return c ? c->serial : 0; };
+        auto cycle = [&](int step) { h.CycleMask(step, listSerial()); };
+        auto invert = [&]() { h.EditSetting(SettingField::InvertMask, SettingOp::Toggle, 0.0f); };
+        auto overlay = [&]() { const auto u = snap(); h.ToggleMaskOverlay(u.settings.uiMaskFile, u.maskContentId); return snap().maskOverlay; };
+
+        need(until([](const UiStatusSnapshot& u) { return u.maskCatalog && u.maskCatalog->leaves.size() == 2; }) &&
+             snap().settings.uiMaskFile.empty(), "first_scan");
+        bool ok = advances(1, [&] { h.SavePreset(L"Plain", err); });
+        presets.Own(L"Plain.json", h.LastSavedPresetIdentity());
+        need(ok, "save_plain");
+
+        // Dirty follows the name and the inversion alone, and nothing that is not saved.
+        ok = advances(0, [&] { cycle(1); }) && snap().settings.uiMaskFile == a && snap().presetDirty && !snap().hasUndo && !snap().maskUsable;
+        ok = ok && idle(MaskStatus::Ready) && snap().maskUsable && snap().maskWidth == 4 && snap().maskHeight == 2;
+        ok = ok && advances(1, [&] { h.SavePreset(L"Masked", err); }) && !snap().presetDirty;
+        presets.Own(L"Masked.json", h.LastSavedPresetIdentity());
+        ok = ok && advances(0, [&] { invert(); }) && snap().presetDirty && snap().settings.invertMask && advances(0, [&] { invert(); }) && !snap().presetDirty;
+        ok = ok && advances(0, [&] { cycle(1); }) && snap().settings.uiMaskFile == b && snap().presetDirty && advances(0, [&] { cycle(-1); }) &&
+             snap().settings.uiMaskFile == a && !snap().presetDirty && idle(MaskStatus::Ready);
+        const uint64_t imageBefore = snap().maskContentId;
+        ok = ok && advances(0, [&] { overlay(); }) && snap().maskOverlay && !snap().presetDirty;
+        ok = ok && advances(0, [&] { h.RefreshMasks(); }) && snap().maskUsable && idle(MaskStatus::Ready) && snap().maskContentId != imageBefore &&
+             !snap().presetDirty && snap().maskOverlay;
+        need(ok, "dirty_rules");
+
+        // The ring wraps both ways and starts at None; stale and malformed steps do nothing.
+        ok = !overlay();
+        cycle(-1);
+        ok = ok && snap().settings.uiMaskFile.empty() && snap().maskStatus == MaskStatus::None;
+        cycle(-1);
+        ok = ok && snap().settings.uiMaskFile == b;
+        cycle(1);
+        ok = ok && snap().settings.uiMaskFile.empty();
+        h.CycleMask(1, listSerial() + 1);
+        h.CycleMask(2, listSerial());
+        ok = ok && snap().settings.uiMaskFile.empty();
+        // Two clicks before one drain both count, each from the latest selection.
+        HostCommand step{};
+        step.type = HostCommandType::CycleMask;
+        step.maskStep = 1;
+        step.maskCatalogSerial = listSerial();
+        EnqueueHostCommand(sh, step);
+        EnqueueHostCommand(sh, step);
+        HostCommand flip{};
+        flip.type = HostCommandType::EditSetting;
+        flip.field = SettingField::InvertMask;
+        flip.op = SettingOp::Toggle;
+        flip.expectedMaskLeaf = a; // meant for the file that was passed over
+        EnqueueHostCommand(sh, flip);
+        h.DrainCommands();
+        ok = ok && snap().settings.uiMaskFile == b && !snap().settings.invertMask;
+        flip.expectedMaskLeaf = b;
+        EnqueueHostCommand(sh, flip);
+        h.DrainCommands();
+        ok = ok && snap().settings.invertMask && idle(MaskStatus::Ready);
+        cycle(-1);
+        ok = ok && snap().settings.uiMaskFile == a && snap().settings.invertMask; // file to file keeps it
+        cycle(-1);
+        ok = ok && snap().settings.uiMaskFile.empty() && !snap().settings.invertMask; // None does not
+        need(ok, "selection_ring");
+
+        // Load, Defaults, starters, Match and Undo.
+        ok = advances(1, [&] { h.LoadPreset(L"Masked", err); }) && snap().settings.uiMaskFile == a && idle(MaskStatus::Ready);
+        overlay();
+        const uint64_t loaded = snap().maskContentId;
+        ok = ok && masks.Rewrite(L"a mask.png", flat(90)) && advances(1, [&] { h.LoadPreset(L"Masked", err); }) && !snap().maskOverlay &&
+             snap().maskUsable && until([loaded](const UiStatusSnapshot& u) { return u.maskContentId != loaded && !u.maskRefreshing; }); // same values, new read
+        overlay();
+        const uint64_t kept = snap().maskContentId;
+        ok = ok && advances(0, [&] { h.LoadPreset(L"Nothing", err); }) && snap().maskOverlay && snap().maskContentId == kept && !snap().presetDirty;
+        ProfileTestHooks::failWrite.store(1);
+        ok = ok && advances(0, [&] { h.SavePreset(L"Masked", err); }) && snap().maskOverlay && !snap().presetError.empty();
+        ok = ok && advances(1, [&] { h.SavePreset(L"Masked", err); }) && snap().maskOverlay && !snap().hasUndo;
+        presets.Own(L"Masked.json", h.LastSavedPresetIdentity());
+        ok = ok && advances(1, [&] { h.RestoreDefaults(); }) && snap().settings.PersistedEquals(Settings{}) && !snap().maskOverlay &&
+             snap().maskStatus == MaskStatus::None;
+        ok = ok && advances(1, [&] { h.UndoLastChange(); }) && snap().settings.uiMaskFile == a && !snap().presetDirty && idle(MaskStatus::Ready);
+        overlay();
+        h.EditSetting(SettingField::MarginWhite, SettingOp::Set, 222.0f);
+        ok = ok && snap().maskOverlay && advances(1, [&] { h.ApplyStarter(DisplayStarter::MiniLed); }) && !snap().maskOverlay &&
+             snap().settings.uiMaskFile == a && snap().settings.marginWhiteNits == 222.0f && snap().settings.marginDimmer && snap().maskUsable;
+        overlay();
+        ok = ok && advances(0, [&] { h.ApplyStarter(DisplayStarter::MiniLed); }) && !snap().maskOverlay; // changes nothing but the view
+        ok = ok && advances(1, [&] { h.MatchEdgeWhite(); }) && snap().settings.marginWhiteNits == snap().settings.paperWhiteNits;
+        ok = ok && advances(1, [&] { h.UndoLastChange(); }) && snap().settings.marginWhiteNits == 222.0f && !snap().settings.marginDimmer;
+        need(ok, "history");
+
+        // Split under Mask Overlay: the first press shows it, the next returns to the older view.
+        h.EditSetting(SettingField::Preview, SettingOp::Set, static_cast<float>(DebugMode::Heatmap));
+        overlay();
+        h.ToggleSplitPreview();
+        ok = !snap().maskOverlay && snap().settings.preview == DebugMode::Split;
+        overlay();
+        h.ToggleSplitPreview();
+        ok = ok && !snap().maskOverlay && snap().settings.preview == DebugMode::Split;
+        h.ToggleSplitPreview();
+        ok = ok && snap().settings.preview == DebugMode::Heatmap;
+        // Leaving through Diagnostic View never turns the overlay back on.
+        overlay();
+        const auto u = snap();
+        h.ToggleMaskOverlay(u.settings.uiMaskFile, u.maskContentId, true);
+        h.ToggleMaskOverlay(u.settings.uiMaskFile, u.maskContentId, true);
+        ok = ok && !snap().maskOverlay && snap().settings.preview == DebugMode::Heatmap;
+        h.ToggleMaskOverlay(u.settings.uiMaskFile, u.maskContentId + 1);
+        h.ToggleMaskOverlay(b, u.maskContentId);
+        ok = ok && !snap().maskOverlay && overlay();
+        h.PanicHideAndDetach();
+        ok = ok && !snap().maskOverlay && snap().maskUsable;
+        need(ok, "views");
+        baselineOk = why.empty();
+
+        // A preset whose PNG is missing still loads, saves and recovers.
+        Settings lost{};
+        lost.uiMaskFile = gone;
+        lost.invertMask = true;
+        ok = writePreset(L"Lost.json", ProfileStore::SerializeJson(lost)) && h.LoadPreset(L"Lost", err) && idle(MaskStatus::Missing) &&
+             snap().presetError.empty() && snap().settings.PersistedEquals(lost) && !snap().presetDirty && !snap().maskUsable &&
+             UiRenderer::MaskStatusNote(snap()) == std::wstring(L"Missing");
+        ok = ok && h.SavePreset(L"Lost2", err);
+        presets.Own(L"Lost2.json", h.LastSavedPresetIdentity());
+        Settings onDisk{};
+        ok = ok && ProfileStore::LoadPreset(folder, L"Lost2", onDisk, err) && onDisk.PersistedEquals(lost);
+        ok = ok && masks.Write(L"gone.png", flat(77));
+        h.RefreshMasks();
+        ok = ok && idle(MaskStatus::Ready) && snap().maskUsable && !snap().presetDirty && snap().settings.PersistedEquals(lost);
+        // A selected file that is no longer listed goes back to None first, in either direction.
+        ok = ok && DeleteOwnedFileIfMatch(masks.PathOf(L"gone.png"), masks.files.back().second);
+        h.RefreshMasks();
+        ok = ok && idle(MaskStatus::Missing);
+        cycle(-1);
+        ok = ok && snap().settings.uiMaskFile.empty();
+        missingRetained = need(ok, "missing_file");
+
+        // Default: the shipped file is only ever read; saves go to the private one.
+        std::string shipped = AsV3Fixture(ProfileStore::SerializeJson(Settings{})), now;
+        const std::wstring shippedPath = presets.path + L"Default.json", ownPath = presets.path + L"Default.local.json";
+        ok = !shipped.empty() && writePreset(L"Default.json", shipped);
+        ok = ok && !h.SavePreset(L"default", err, false) && GetFileAttributesW(ownPath.c_str()) == INVALID_FILE_ATTRIBUTES; // exists, not approved
+        ok = ok && h.LoadPreset(L"Default", err) && snap().settings.PersistedEquals(Settings{});
+        h.CycleMask(1, listSerial());
+        ok = ok && h.SavePreset(L"default", err, true) && snap().presetName == L"Default";
+        presets.Own(L"Default.local.json", h.LastSavedPresetIdentity());
+        ok = ok && ReadAll(shippedPath, now) && now == shipped && ReadAll(ownPath, now) && now.find("\"a mask.png\"") != std::string::npos;
+        std::vector<std::wstring> names;
+        ok = ok && ProfileStore::ListPresets(folder, names) && std::count(names.begin(), names.end(), L"Default") == 1 &&
+             std::none_of(names.begin(), names.end(), [](const std::wstring& n) { return n.find(L'.') != std::wstring::npos; });
+        ok = ok && ProfileStore::LoadPreset(folder, L"DEFAULT", onDisk, err) && onDisk.uiMaskFile == a && !ProfileStore::IsValidPresetName(L"Default.local");
+        h.CycleMask(-1, listSerial());
+        ok = ok && h.SavePreset(L"Default", err, true) && ReadAll(shippedPath, now) && now == shipped &&
+             ProfileStore::LoadPreset(folder, L"Default", onDisk, err) && onDisk.uiMaskFile.empty();
+        const FileIdentity own = h.LastSavedPresetIdentity();
+        // A damaged private file is an error, not a silent return to the shipped one.
+        ok = ok && DeleteOwnedFileIfMatch(ownPath, own) && writePreset(L"Default.local.json", "{ broken");
+        ok = ok && !ProfileStore::LoadPreset(folder, L"Default", onDisk, err) && ProfileStore::PresetExists(folder, L"default");
+        ok = ok && DeleteOwnedFileIfMatch(ownPath, presets.files.back().identity) && ProfileStore::LoadPreset(folder, L"Default", onDisk, err);
+        ok = ok && DeleteOwnedFileIfMatch(shippedPath, [&] {
+            HANDLE f = CreateFileW(shippedPath.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            const FileIdentity id = CaptureFileIdentity(f);
+            if (f != INVALID_HANDLE_VALUE) CloseHandle(f);
+            return id;
+        }());
+        std::wstring actual;
+        ok = ok && !ProfileStore::PresetExists(folder, L"Default") && h.SavePreset(L"Default", err, false);
+        presets.Own(L"Default.local.json", h.LastSavedPresetIdentity());
+        ok = ok && ProfileStore::PresetExists(folder, L"dEFAULT", &actual) && actual == L"Default" && ProfileStore::ListPresets(folder, names) &&
+             std::count(names.begin(), names.end(), L"Default") == 1;
+        privateDefault = need(ok, "private_default");
+        h.Shutdown();
+
+        // Without both switches no host ever touches a folder.
+        auto off = std::make_shared<AppSharedState>();
+        off->enableMaskIo = true; // no folder of its own, and not the normal app
+        HostAudit auditOff{ tt, off, "mask isolation" };
+        OverlayHost refused(off);
+        ok = refused.Init(false);
+        refused.ApplySettings(masked);
+        {
+            std::lock_guard<std::mutex> lock(off->mutex);
+            ok = ok && off->uiStatus.maskStatus == MaskStatus::WorkerFailed && !off->uiStatus.maskUsable && off->uiStatus.maskCatalog->leaves.empty();
+        }
+        // The same for presets: a made-up list, no reads, no writes. The count covers every host so far.
+        std::wstring loadErr, saveErr;
+        {
+            std::lock_guard<std::mutex> lock(off->mutex);
+            ok = ok && off->presetNames == std::vector<std::wstring>{ L"Default" };
+        }
+        ok = ok && !refused.LoadPreset(L"Default", loadErr) && !loadErr.empty() && !refused.SavePreset(L"Isolated", saveErr) && !saveErr.empty();
+        refused.Shutdown();
+        ok = ok && ProfileTestHooks::appFolderUses.load() == 0 && !ProfileStore::DefaultPresetsDir().empty() &&
+             ProfileTestHooks::appFolderUses.exchange(0) == 1; // the counter itself works
+        need(ok, "isolation");
+    }
+    const bool ok = why.empty() && legacy == 3 && rejectedGroups == 8 && starters == 3 && roundTrip && missingRetained && baselineOk && privateDefault;
+    char mj[256]{};
+    if (ok) {
+        std::snprintf(mj, sizeof(mj),
+                      "{\"legacyVersions\":%u,\"rejectedGroups\":%u,\"starters\":%u,\"roundTrip\":%d,\"missingRetained\":%d,\"baselineOk\":%d,\"privateDefault\":%d}",
+                      legacy, rejectedGroups, starters, roundTrip ? 1 : 0, missingRetained ? 1 : 0, baselineOk ? 1 : 0, privateDefault ? 1 : 0);
+    }
+    tt.Check("ui_mask_preset_v4", ok, ok ? 1.0 : 0.0, 1.0, why, mj);
+}
+
+struct MaskLiveMetrics {
+    uint32_t steps = 0;
+    uint64_t uploads = 0, freshDelta = 0, generationDelta = 0, hides = 0, staleCommits = 0, minPresentDelta = 0;
+};
+
+// Shared by both live scenarios: what the last presented frame actually shows.
+struct MaskLive {
+    OverlayHost& h;
+    AppSharedState& sh;
+    double tone = 0.0; // the helper's gray, tone mapped
+    MaskLive(OverlayHost& host, AppSharedState& shared) : h(host), sh(shared) {
+        tone = RefToneNits(RefDecode(224 / 255.0, 0), 203.0, 1207.0, 0, 0, 2.2, 0.70, 2.0);
+    }
+    AppSharedState::MaskProbeSample Probe() { std::lock_guard<std::mutex> lock(sh.mutex); return sh.testMaskProbeSample; }
+    UiStatusSnapshot Snap() { std::lock_guard<std::mutex> lock(sh.mutex); return sh.uiStatus; }
+    RenderTelemetry Telemetry() { std::lock_guard<std::mutex> lock(sh.mutex); return sh.telemetry; }
+    // Both halves at the expected coverage, in the plain view or under the cyan one.
+    bool Shows(const AppSharedState::MaskProbeSample& s, int left, int right, bool cyan = false) const {
+        auto side = [&](const float (&rgb)[3], int code) {
+            const double c = code / 255.0, base = RefMasked(tone, c), t = cyan ? 0.55 * c : 0.0;
+            for (int i = 0; i < 3; ++i) {
+                const double want = (1.0 - t) * base + (i == 0 ? 0.0 : t * 203.0);
+                if (!std::isfinite(rgb[i])) return false; // no comparison with NaN is ever true
+                if (std::abs(80.0 * rgb[i] - want) > 3.0) return false; // the source is captured, not synthetic
+            }
+            return true;
+        };
+        return side(s.left, left) && side(s.right, right);
+    }
+    // A frame presented after `since` that shows exactly this. Never asks for a redraw itself.
+    template <class Watch>
+    bool Await(uint64_t since, int left, int right, bool cyan, bool masked, double ms, Watch&& watch, AppSharedState::MaskProbeSample* out = nullptr) {
+        const double end = QpcNowMs() + ms;
+        do {
+            const auto s = Probe();
+            const UiStatusSnapshot u = Snap();
+            if (s.presents > since && s.contentId == (masked ? u.maskContentId : 0) && Shows(s, left, right, cyan)) {
+                if (out) *out = s;
+                return true;
+            }
+            PumpHost(h, 1);
+            if (!watch()) return false;
+        } while (QpcNowMs() < end);
+        return false;
+    }
+    bool Await(uint64_t since, int left, int right, bool cyan = false, bool masked = true, double ms = 3000.0) {
+        return Await(since, left, right, cyan, masked, ms, []() { return true; });
+    }
+    template <class Pred>
+    bool Until(Pred&& pred, double ms = 3000.0) {
+        const double end = QpcNowMs() + ms;
+        while (!pred() && QpcNowMs() < end) PumpHost(h, 1);
+        return pred();
+    }
+    uint64_t Presents() const { return sh.testPresentedCount.load(); }
+    void Cycle(int step) { const auto c = Snap().maskCatalog; h.CycleMask(step, c ? c->serial : 0); }
+    void ToggleOverlay() { const auto u = Snap(); h.ToggleMaskOverlay(u.settings.uiMaskFile, u.maskContentId); }
+};
+
+std::vector<uint8_t> HalvesPng(uint8_t left, uint8_t right, PngDamage damage = PngDamage::None) {
+    return GrayPng(96, 32, [=](uint32_t x, uint32_t) { return x < 48 ? left : right; }, damage);
+}
+
+// Six mask changes over a source that sends no new frames: each one alone must redraw the picture.
+bool RunMaskRepaintSteps(OverlayHost& h, AppSharedState& sh, MaskFolder& f, MaskLiveMetrics& m, std::string& stage) {
+    MaskLive live(h, sh);
+    stage = "nonfinite_control"; // one bad channel must fail a sample that is otherwise exact
+    AppSharedState::MaskProbeSample exact{};
+    for (int i = 0; i < 3; ++i) {
+        exact.left[i] = static_cast<float>(RefMasked(live.tone, 1.0) / 80.0);
+        exact.right[i] = static_cast<float>(RefMasked(live.tone, 64 / 255.0) / 80.0);
+    }
+    if (!live.Shows(exact, 255, 64)) return false;
+    for (int i = 0; i < 6; ++i) {
+        for (const float bad : { std::numeric_limits<float>::quiet_NaN(), std::numeric_limits<float>::infinity() }) {
+            AppSharedState::MaskProbeSample s = exact;
+            (i < 3 ? s.left[i] : s.right[i - 3]) = bad;
+            if (live.Shows(s, 255, 64)) return false;
+        }
+    }
+    stage = "visible";
+    if (!WaitForState(h, OverlayState::Visible, 4000)) return false;
+    sh.testMaskProbe.store(true);
+    h.RefreshMasks();
+    stage = "catalog";
+    if (!live.Until([&] { const auto u = live.Snap(); return u.maskCatalog && u.maskCatalog->leaves.size() == 2 && !u.maskRefreshing; })) return false;
+    PumpHost(h, 400);
+
+    const uint64_t generation = sh.activeGeneration.load(), attach = h.AttachId(), hides = sh.testHideCalls.load();
+    const uint64_t uploads = sh.testMaskUploads.load(), consumed = live.Telemetry().consumedFrames;
+    m.minPresentDelta = UINT64_MAX;
+    auto step = [&](const char* name, int left, int right, bool cyan, auto&& action) {
+        stage = name;
+        const uint64_t since = live.Presents();
+        uint64_t version = 0, revision = 0;
+        action();
+        {
+            std::lock_guard<std::mutex> lock(sh.mutex);
+            version = sh.settingsVersion;
+            revision = sh.maskFrame.revision;
+        }
+        AppSharedState::MaskProbeSample s{};
+        if (!live.Await(since, left, right, cyan, true, 2000.0, [&] { return OverlayShown(h) && h.IsRenderReady() && h.State() == OverlayState::Visible; }, &s) ||
+            s.settingsVersion < version || s.revision < revision) return false;
+        m.minPresentDelta = std::min(m.minPresentDelta, s.presents - since);
+        ++m.steps;
+        return true;
+    };
+    const bool ok =
+        step("select_a", 255, 64, false, [&] { live.Cycle(1); }) &&
+        step("switch_to_b", 32, 224, false, [&] { live.Cycle(1); }) &&
+        step("invert", 223, 31, false, [&] { h.EditSetting(SettingField::InvertMask, SettingOp::Toggle, 0.0f); }) &&
+        step("overlay_on", 223, 31, true, [&] { live.ToggleOverlay(); }) &&
+        step("overlay_off", 223, 31, false, [&] { live.ToggleOverlay(); }) &&
+        step("replace_b", 55, 247, false, [&] { if (f.Rewrite(L"b.png", HalvesPng(200, 8))) h.RefreshMasks(); });
+    if (!ok) return false;
+    stage = "counters";
+    PumpHost(h, 100);
+    m.uploads = sh.testMaskUploads.load() - uploads;
+    m.freshDelta = live.Telemetry().consumedFrames - consumed;
+    m.generationDelta = sh.activeGeneration.load() - generation;
+    m.hides = sh.testHideCalls.load() - hides;
+    {
+        std::lock_guard<std::mutex> lock(sh.mutex);
+        m.staleCommits = sh.testMaskStaleCommits;
+    }
+    return h.AttachId() == attach && m.steps == 6 && m.uploads == 3 && m.freshDelta == 0 && m.generationDelta == 0 &&
+           m.hides == 0 && m.staleCommits == 0 && m.minPresentDelta >= 1;
+}
+
+// Overlapping, late, failing and interrupted loads on a running overlay.
+bool RunMaskStress(OverlayHost& h, AppSharedState& sh, HWND target, MaskFolder& f, HANDLE barrier, std::string& stage) {
+    MaskLive live(h, sh);
+    stage = "stress_visible";
+    if (!WaitForState(h, OverlayState::Visible, 4000)) return false;
+    sh.testMaskProbe.store(true);
+    h.RefreshMasks();
+    if (!live.Until([&] { const auto u = live.Snap(); return u.maskCatalog && u.maskCatalog->leaves.size() == 2; })) return false;
+
+    // The reader is held for many host ticks: everything else keeps working.
+    auto hold = [&] { ResetEvent(barrier); MaskTestHooks::workerBarrier.store(barrier); };
+    auto release = [&] { MaskTestHooks::workerBarrier.store(nullptr); SetEvent(barrier); };
+    stage = "stress_blocked_worker";
+    hold();
+    uint64_t since = live.Presents();
+    live.Cycle(1);                 // A
+    PumpHost(h, 60);
+    h.EditSetting(SettingField::InvertMask, SettingOp::Toggle, 0.0f); // while it is still loading
+    const double begun = QpcNowMs();
+    PumpHost(h, 150);
+    if (QpcNowMs() - begun > 1000.0 || live.Snap().maskStatus != MaskStatus::Loading || !OverlayShown(h) ||
+        live.Presents() <= since || !live.Await(since, 0, 0, false, false)) return false;
+    stage = "stress_a_b_a";
+    live.Cycle(1);                 // B
+    live.Cycle(-1);                // back to A before anything finished
+    since = live.Presents();
+    release();
+    if (!live.Await(since, 0, 191) || !live.Snap().settings.invertMask) return false;
+    h.EditSetting(SettingField::InvertMask, SettingOp::Toggle, 0.0f);
+
+    stage = "stress_clear_while_loading";
+    hold();
+    live.Cycle(1);
+    live.Cycle(1);                 // None
+    since = live.Presents();
+    release();
+    PumpHost(h, 150);
+    if (live.Snap().maskStatus != MaskStatus::None || live.Snap().maskUsable || !live.Await(0, 0, 0, false, false)) return false;
+
+    stage = "stress_corrupt_replacement";
+    live.Cycle(-1);                // B
+    since = live.Presents();
+    if (!live.Await(0, 32, 224)) return false;
+    std::vector<std::vector<uint8_t>> corrupt = { HalvesPng(32, 224) };
+    corrupt[0][corrupt[0].size() - 24] ^= 0x11; // a bad chunk checksum, then valid checksums around bad streams
+    for (const PngDamage d : { PngDamage::ReservedBlock, PngDamage::CutShort, PngDamage::BadAdler, PngDamage::BadFilter, PngDamage::Trailing }) {
+        corrupt.push_back(HalvesPng(32, 224, d));
+    }
+    for (size_t i = 0; i < corrupt.size(); ++i) {
+        stage = "stress_corrupt_replacement_" + std::to_string(i);
+        live.ToggleOverlay();
+        if (!live.Snap().maskOverlay || !f.Rewrite(L"b.png", corrupt[i], true)) return false;
+        since = live.Presents();
+        h.EditSetting(SettingField::InvertMask, SettingOp::Toggle, 0.0f); // must not light up an unavailable mask
+        h.RefreshMasks();
+        if (!live.Until([&] { return live.Snap().maskStatus == MaskStatus::InvalidPng; }) || live.Snap().maskOverlay ||
+            live.Snap().maskUsable || !live.Snap().settings.invertMask || live.Snap().settings.uiMaskFile.empty() ||
+            !live.Await(since, 0, 0, false, false)) return false;
+        h.EditSetting(SettingField::InvertMask, SettingOp::Toggle, 0.0f);
+        stage = "stress_retry_" + std::to_string(i);
+        since = live.Presents();
+        if (!f.Rewrite(L"b.png", HalvesPng(32, 224), true)) return false;
+        h.RefreshMasks();
+        if (!live.Await(since, 32, 224)) return false;
+    }
+
+    stage = "stress_upload_failure";
+    sh.testInjectMaskUploadFail.store(1);
+    since = live.Presents();
+    h.RefreshMasks();
+    if (!live.Until([&] { return live.Snap().maskStatus == MaskStatus::UploadFailed; }) || live.Snap().maskUsable ||
+        !live.Await(since, 0, 0, false, false)) return false;
+    PumpHost(h, 150);
+    if (sh.injectedErrorCount.load() != 1) return false; // tried once, not once per frame
+    sh.testInjectMaskUploadFail.store(0);
+    since = live.Presents();
+    h.RefreshMasks();
+    if (!live.Await(since, 32, 224) || live.Snap().maskStatus != MaskStatus::Ready) return false;
+
+    stage = "stress_resize";
+    uint64_t uploads = sh.testMaskUploads.load();
+    auto resize = [&](uint32_t w, uint32_t hgt) {
+        DWORD_PTR done = 0;
+        since = live.Presents();
+        return SendMessageTimeoutW(target, WM_APP + 31, w, static_cast<LPARAM>(hgt), SMTO_ABORTIFHUNG, 1000, &done) && done == 1 &&
+               live.Until([&] { return live.Telemetry().width == w && h.State() == OverlayState::Visible; }, 5000.0) &&
+               live.Await(since, 32, 224);
+    };
+    if (!resize(kHelperResizedW, kHelperResizedH) || !resize(kHelperClientW, kHelperClientH)) return false;
+
+    stage = "stress_device_loss";
+    uploads = sh.testMaskUploads.load();
+    sh.testInjectDeviceLossOnce.store(true);
+    if (!WaitForState(h, OverlayState::Recovering, 1000)) return false;
+    since = live.Presents();
+    if (!WaitForState(h, OverlayState::Visible, 4000) || !live.Await(since, 32, 224) || sh.testMaskUploads.load() != uploads + 1) return false;
+
+    stage = "stress_reattach";
+    h.DetachTarget(L"test detach");
+    PumpHost(h, 100);
+    live.Cycle(-1);                // choosing a file does not need a running overlay
+    if (!live.Until([&] { return live.Snap().maskUsable; })) return false;
+    live.ToggleOverlay();
+    if (!live.Snap().maskOverlay) return false;
+    since = live.Presents();
+    h.SetSourceAcknowledgedSdr(true);
+    if (!h.AttachTarget(target, true) || !WaitForState(h, OverlayState::Visible, 4000) || !live.Await(since, 255, 64, true)) return false;
+
+    stage = "stress_stop_while_loading";
+    hold();
+    live.Cycle(1);
+    PumpHost(h, 30);
+    const double stopAt = QpcNowMs();
+    h.PanicHideAndDetach();
+    if (QpcNowMs() - stopAt > 200.0 || OverlayShown(h) || live.Snap().maskOverlay) return false;
+    release();
+    if (!live.Until([&] { return live.Snap().maskUsable; }) || live.Snap().maskOverlay || h.HasTarget()) return false;
+    // The host is destroyed with a load still held; closing must not wait for it.
+    hold();
+    h.RefreshMasks();
+    PumpHost(h, 30);
+    {
+        std::lock_guard<std::mutex> lock(sh.mutex);
+        if (sh.testMaskStaleCommits != 0) return false;
+    }
+    stage = "stress_shutdown";
+    const double shutAt = QpcNowMs();
+    h.Shutdown();
+    return QpcNowMs() - shutAt < 3000.0;
+}
+
+void TestMaskLiveRepaint(const RECT* corner, TestTracker& tt) {
+    MaskHookGuard hooks;
+    LiveResult steps, stress;
+    MaskLiveMetrics m{};
+    std::string stepStage = "helper", stressStage = "helper";
+    auto prepare = [](MaskFolder& f) { return !f.dir.empty() && f.Write(L"a.png", HalvesPng(255, 64)) && f.Write(L"b.png", HalvesPng(32, 224)); };
+    auto enable = [](MaskFolder& f) {
+        return [&f](AppSharedState& sh) {
+            std::lock_guard<std::mutex> lock(sh.mutex);
+            sh.enableMaskIo = true;
+            sh.testMasksDir = f.dir;
+        };
+    };
+    HANDLE barrier = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    if (corner && barrier) {
+        MaskFolder f(L"mask_live");
+        HelperProcess helper(*corner, L"static");
+        if (helper.Window() && prepare(f)) {
+            RunLive(helper.Window(), steps, enable(f), [&](OverlayHost& h, AppSharedState& sh) {
+                return RunMaskRepaintSteps(h, sh, f, m, stepStage);
+            }, &stepStage);
+        }
+    }
+    if (steps.ok && barrier) {
+        MaskFolder f(L"mask_stress");
+        HelperProcess helper(*corner, L"");
+        if (helper.Window() && prepare(f)) {
+            RunLive(helper.Window(), stress, enable(f), [&](OverlayHost& h, AppSharedState& sh) {
+                return RunMaskStress(h, sh, helper.Window(), f, barrier, stressStage);
+            }, &stressStage);
+        }
+    }
+    SafeCloseHandle(barrier);
+    tt.runtimeErrorCount += steps.errors + stress.errors;
+    const bool ok = steps.ok && steps.errors == 0 && stress.ok && stress.errors == 0;
+    char mj[256]{};
+    std::string detail;
+    if (ok) {
+        std::snprintf(mj, sizeof(mj),
+                      "{\"steps\":%u,\"contentUploads\":%llu,\"freshDelta\":%llu,\"generationDelta\":%llu,\"hides\":%llu,\"staleCommits\":%llu,\"minPresentDelta\":%llu}",
+                      m.steps, static_cast<unsigned long long>(m.uploads), static_cast<unsigned long long>(m.freshDelta),
+                      static_cast<unsigned long long>(m.generationDelta), static_cast<unsigned long long>(m.hides),
+                      static_cast<unsigned long long>(m.staleCommits), static_cast<unsigned long long>(m.minPresentDelta));
+    } else {
+        detail = steps.ok ? stress.detail : steps.detail;
+        char counts[160]{};
+        std::snprintf(counts, sizeof(counts), " steps=%u uploads=%llu fresh=%llu gen=%llu hides=%llu stale=%llu", m.steps,
+                      static_cast<unsigned long long>(m.uploads), static_cast<unsigned long long>(m.freshDelta),
+                      static_cast<unsigned long long>(m.generationDelta), static_cast<unsigned long long>(m.hides),
+                      static_cast<unsigned long long>(m.staleCommits));
+        detail += counts;
+    }
+    tt.Check("ui_mask_live_repaint", ok, ok ? 1.0 : 0.0, 1.0, detail, mj);
 }
 
 } // namespace
@@ -5695,6 +7946,7 @@ int RunSelfTest(bool injectDeliberateFailure) {
         TestLiveShowGate(gotCorner ? &corner : nullptr, tt);
         TestHelperBounds(gotCorner ? &corner : nullptr, tt);
         TestCommandHardening(tt, livePeak);
+        TestMaskLiveRepaint(gotCorner ? &corner : nullptr, tt);
     }
 
     // 2x same-HWND device recovery
@@ -5713,7 +7965,7 @@ int RunSelfTest(bool injectDeliberateFailure) {
         tt.Check("same_hwnd_device_recovery_2x", ok, rebuilds, 2.0, WideToUtf8(err));
     }
 
-    // DirectWrite 96 / 144 / 192 DPI layout fit + strict allFit + scroll hit-test clip
+    // DirectWrite 96 / 120 / 144 / 192 DPI layout fit + strict allFit + scroll hit-test clip
     {
         std::wstring detail;
         bool ok = UiRenderer::VerifyDpiLayouts(detail);
@@ -5790,13 +8042,15 @@ int RunSelfTest(bool injectDeliberateFailure) {
                        !ProfileStore::IsValidPresetName(L"bad/name") &&
                        !ProfileStore::IsValidPresetName(L"trailing ");
         std::string json = ProfileStore::SerializeJson(def);
+        const size_t verAt = json.find("\"version\": 4,");
+        const bool verFound = verAt != std::string::npos;
         std::string dupJson = json;
-        dupJson.replace(dupJson.find("\"version\": 3,"), 13, "\"version\": 3, \"version\": 3,");
+        if (verFound) dupJson.replace(verAt, 13, "\"version\": 4, \"version\": 4,");
         Settings dummy{};
-        bool dupRejected = !ProfileStore::ParseJsonStrict(dupJson, dummy, pErr);
+        bool dupRejected = verFound && !ProfileStore::ParseJsonStrict(dupJson, dummy, pErr);
         std::string unkJson = json;
-        unkJson.replace(unkJson.find("\"version\": 3,"), 13, "\"version\": 3, \"extra\": 1,");
-        bool unkRejected = !ProfileStore::ParseJsonStrict(unkJson, dummy, pErr);
+        if (verFound) unkJson.replace(verAt, 13, "\"version\": 4, \"extra\": 1,");
+        bool unkRejected = verFound && !ProfileStore::ParseJsonStrict(unkJson, dummy, pErr);
 
         // RAII guard for ProfileTestHooks so hooks are always reset on every exit path.
         struct ProfileHookGuard {
@@ -5924,11 +8178,16 @@ int RunSelfTest(bool injectDeliberateFailure) {
     TestScreenshotRoundTrip(tt);
     TestLiliumAnalysis(dev.Get(), ctx.Get(), tt);
     TestPresetVersions(tt);
+    TestMaskDecodeAndContainment(tt);
+    TestMaskPresetV4(tt);
+    TestMaskGpuRolloff(dev.Get(), ctx.Get(), tt);
+    TestMaskPreviewAndShots(dev.Get(), ctx.Get(), tt);
     TestAnalysisDiscipline(dev.Get(), ctx.Get(), tt);
     TestScreenshotHardening(tt);
     TestSafetySequences(dev.Get(), ctx.Get(), tt);
     TestCommitCancellation(dev.Get(), ctx.Get(), tt);
     TestColorScienceTier2AndStarters(dev.Get(), ctx.Get(), pipe, tt);
+    TestRenoFxItm(dev.Get(), ctx.Get(), tt);
 
     // 4K GPU timestamp benchmark (honest p95 <= 3.0 ms, p99 < 6.25 ms)
     RunBenchmark4K(dev.Get(), ctx.Get(), pipe, tt);

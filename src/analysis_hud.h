@@ -11,6 +11,7 @@ namespace wgc_itm {
 struct HudData {
     ToneCurve curve = ToneCurve::SmoothPQ;
     DebugMode view = DebugMode::Off;
+    bool maskOverlay = false; // temporary cyan mask view on top of `view`
     float peakNits = 1207.0f;
     float paperNits = 203.0f;
     float sessionMaxCll = 0.0f;

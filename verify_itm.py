@@ -10,7 +10,9 @@ import os
 import re
 import struct
 import subprocess
+import stat
 import sys
+import tempfile
 import zlib
 from pathlib import Path
 
@@ -25,7 +27,7 @@ C3 = 18.6875
 
 # Versioned row manifest: every listed check must be present exactly once, pass, report the trusted
 # limit below, carry an "actual" in the required domain, and satisfy independent compound predicates.
-MANIFEST_VERSION = 12
+MANIFEST_VERSION = 14
 
 
 def _rows(rule: tuple[str, float, float], names: str) -> dict[str, tuple[str, float, float]]:
@@ -66,7 +68,9 @@ SELFTEST_RULES: dict[str, tuple[str, float, float]] = {
         c2_quartic_pq_continuity_and_monotonic margin_dimmer_cinfinity_rolloff
         emissive_yf_lift_hue_preserving gamut_p3_hyperbolic_headroom_and_guard
         hans_local_highlights_and_margin_order specular_blowout_and_dither_black_exact
-        display_starters_oled_miniled_and_presets_v3"""),
+        display_starters_oled_miniled_and_presets_v3
+        ui_mask_decode_and_containment ui_mask_gpu_rolloff ui_mask_preview_and_shots ui_mask_preset_v4
+        ui_mask_live_repaint renofx_itm_curve_and_gamut"""),
     **_rows(ZERO, """
         recover8_all_levels_trunc_and_rne alpha0_not_fatal_p0_2 native_safety_one_pixel_no_latch
         native_safety_thresh_minus_1_no_latch rcas_243_protection_all_axes deband_flat_exact_and_grain_gate_zero
@@ -74,7 +78,7 @@ SELFTEST_RULES: dict[str, tuple[str, float, float]] = {
     **_rows(("u32_eq", 4096, 4096), """
         coverage_4096_debug_0 coverage_4096_debug_1 coverage_4096_debug_2 coverage_4096_debug_3
         coverage_4096_debug_4 coverage_4096_debug_5"""),
-    "shader_compile_and_abi_reflection": ("u32_eq", 208, 208),
+    "shader_compile_and_abi_reflection": ("u32_eq", 224, 224),
     "same_hwnd_device_recovery_2x": ("u32_eq", 2, 2),
     "stored_white_15_0859375_exact": ("eq", 15.0859375, 15.0859375),
     "dxbc_disassembly_twosum": ("u32_ge", 50, 50),
@@ -121,6 +125,12 @@ COMPOUND_METRIC_TESTS = (
         "hans_local_highlights_and_margin_order",
         "specular_blowout_and_dither_black_exact",
         "display_starters_oled_miniled_and_presets_v3",
+        "ui_mask_decode_and_containment",
+        "ui_mask_gpu_rolloff",
+        "ui_mask_preview_and_shots",
+        "ui_mask_preset_v4",
+        "ui_mask_live_repaint",
+        "renofx_itm_curve_and_gamut",
         "smoke_helper_footprint",
         "smoke_helper_resized_footprint",
         "smoke_split_preview",
@@ -138,8 +148,11 @@ SELFTEST_ALLOWED_INFO = frozenset(
 SMOKE_ALLOWED_INFO = frozenset()
 
 ICC_SHA256 = "997c850563e879797ea23fa8efc89a11d8395533df9b3f5e5e8ff3ece7e5b919"
-# User output, not part of the shipped package.
-UNSHIPPED_DIRS = {"screenshots", ".git", "__pycache__"}
+# User files and output directly below the root, not part of the shipped package. Never entered.
+UNSHIPPED_DIRS = {"screenshots", "masks", ".git", "__pycache__"}
+SHIPPED_PRESET = "Default.json"
+# The shipped preset stays at version 3 (no UI mask); line endings are normalized before hashing.
+SHIPPED_PRESET_SHA256 = "fa3ebc0fd61690a14da43d0075329d81ec4edbb531a9e992e1ead639fe6251d3"
 
 
 def pq_enc(nits: float) -> float:
@@ -191,6 +204,72 @@ def cinf_rolloff_ref(x: float, M: float = 203.0) -> float:
     return a + R / (1.5 * u + w)
 
 
+# RenoFX ITM (linear Rec.709 in, relative to Normal White), from the published formulas.
+ITM_FROM_709 = ((0.661046094, 0.268235362, 0.070718544), (0.072510637, 0.917026049, 0.010463314),
+                (0.021325392, 0.089591028, 0.889083580))
+ITM_TO_709 = ((1.565554472, -0.446280922, -0.119273550), (-0.123504301, 1.126943255, -0.003438953),
+              (-0.025105835, -0.102855222, 1.127961057))
+TARGET_FROM_709 = {
+    "rec709": ((1.0, 0.0, 0.0), (0.0, 1.0, 0.0), (0.0, 0.0, 1.0)),
+    "displayP3": ((0.8224619687, 0.1775380313, 0.0), (0.0331941989, 0.9668058011, 0.0),
+                  (0.0170826307, 0.0723974407, 0.9105199286)),
+    "bt2020": ((0.6274038959, 0.3292830384, 0.0433130657), (0.0690972894, 0.9195403951, 0.0113623156),
+               (0.0163914389, 0.0880133079, 0.8955952532)),
+}
+LUMA_YF = (0.220118, 0.692514, 0.087368)
+LUMA_709 = (0.2126390059, 0.7151686788, 0.0721923154)
+
+
+def _dot(a, b) -> float:
+    return sum(x * y for x, y in zip(a, b))
+
+
+def renofx_curve_ref(x: float, mult: float, start: float = 0.15, ramp: float = 1.0) -> float:
+    if x <= start or mult <= 1.0:
+        return x
+    if x >= 1.0:
+        return x * mult
+    r, span = 1.0 - start, mult - start
+    u = (x - start) / r
+    t = min(4.0 * u, 1.0)
+    onset = 1.0 if t >= 1.0 else 1.0 / (1.0 + 2.0 ** max(-500.0, min(500.0, (1.0 - 2.0 * t) / (t * (1.0 - t)))))
+    return start + r * u / max(1.0 - (1.0 - r / span) * u ** (1.0 / ramp) * onset, r / span)
+
+
+def renofx_nits_ref(lin: tuple, target: str, boost: float = 0.75, W: float = 203.0, P: float = 1207.0) -> float:
+    """Rec.709 luminance in nits of one color at the factory start and ramp."""
+    mult = P / W
+    lifted = [renofx_curve_ref(_dot(row, lin), mult) for row in ITM_FROM_709]
+    boosted = [_dot(row, lifted) for row in ITM_TO_709]
+    y = _dot(LUMA_YF, lin)
+    ref = [c * renofx_curve_ref(y, mult) / y for c in lin]
+    origin = [_dot(row, ref) for row in TARGET_FROM_709[target]]
+    delta = [_dot(row, [b - c for b, c in zip(boosted, ref)]) for row in TARGET_FROM_709[target]]
+    eps = max(*origin, 1e-6) * 1e-5
+    demand = max(-d / (max(o, 0.0) + eps) for o, d in zip(origin, delta))
+    if demand > 0.0:
+        zero = 1.0 - math.log2(1.0 + 2.0 ** 16.0) / 16.0
+        limit = (1.0 - math.log2(1.0 + 2.0 ** max(-500.0, 16.0 * (1.0 - demand))) / 16.0 - zero) / (1.0 - zero)
+        boosted = [c + (b - c) * limit / demand for b, c in zip(boosted, ref)]
+    ratio = _dot(LUMA_YF, boosted) / y
+    weight = boost / (1.0 + 0.35 * math.log2(max(ratio, 1.0)) ** 2)
+    return W * _dot(LUMA_709, [c * ratio + (b - c * ratio) * weight for b, c in zip(boosted, lin)])
+
+
+# Measured brightness of the two primaries that show what Color Range and the color boost do.
+RENOFX_NITS: dict[str, float] = {
+    "redNits": renofx_nits_ref((1.0, 0.0, 0.0), "displayP3"),
+    "redStandardNits": renofx_nits_ref((1.0, 0.0, 0.0), "rec709"),
+    "redNoBoostNits": renofx_nits_ref((1.0, 0.0, 0.0), "displayP3", boost=0.0),
+    "blueP3Nits": renofx_nits_ref((0.0, 0.0, 1.0), "displayP3"),
+    "blue2020Nits": renofx_nits_ref((0.0, 0.0, 1.0), "bt2020"),
+}
+RENOFX_EXACT: dict[str, int] = {
+    "samples": 8 * 3 * (17 ** 3 - 17),  # 8 settings, 3 color ranges, every colored point of the cube
+    "oogCount": 0, "hansLocalOk": 1, "maskOk": 1, "presetOk": 1}
+RENOFX_KEYS = {"neutralMaxErr", "belowStartDelta", "colorMaxErr"} | set(RENOFX_NITS) | set(RENOFX_EXACT)
+
+
 def half_trunc(val: float) -> float:
     packed = struct.pack("<e", val)
     bits = struct.unpack("<H", packed)[0]
@@ -199,6 +278,11 @@ def half_trunc(val: float) -> float:
         bits -= 1
         unpacked = struct.unpack("<e", struct.pack("<H", bits))[0]
     return unpacked
+
+
+def mask_ref(s: float) -> float:
+    """Displayed nits of 1207-nit white under UI mask coverage s, limited to 203 nits, as stored in FP16."""
+    return 80.0 * half_trunc(((1.0 - s) * 1207.0 + s * cinf_rolloff_ref(1207.0, 203.0)) / 80.0)
 
 
 def run_cmd(args: list[str], timeout_s: int = 180) -> tuple[int, str, str]:
@@ -477,6 +561,62 @@ def validate_compound_metrics(name: str, row: dict) -> str | None:
             return "starter_bad_rejected"
         return None
 
+    if name == "renofx_itm_curve_and_gamut":
+        m = row.get("metrics")
+        if not isinstance(m, dict) or set(m.keys()) != RENOFX_KEYS:
+            return "metrics_schema"
+        for key, want in RENOFX_EXACT.items():
+            if not (is_u32(m[key]) and m[key] == want):
+                return f"renofx_{key}"
+        if not all(is_finite_number(m[key]) for key in RENOFX_KEYS):
+            return "renofx_nonfinite"
+        # FP16 storage alone costs up to 0.625 nit near white, so an error of exactly zero was never measured.
+        if not 0.0 < m["neutralMaxErr"] <= 0.75:
+            return "renofx_neutralMaxErr"
+        if m["belowStartDelta"] != 0.0:
+            return "renofx_belowStartDelta"
+        if not 0.0 < m["colorMaxErr"] <= 1.5:
+            return "renofx_colorMaxErr"
+        for key, want in RENOFX_NITS.items():
+            if abs(m[key] - want) > 0.25:
+                return f"renofx_{key}"
+        if not (m["redNits"] > 60.0 and m["redStandardNits"] < 45.0):
+            return "renofx_red_not_lifted"
+        if not m["blue2020Nits"] > m["blueP3Nits"] + 10.0:
+            return "renofx_color_range_ignored"
+        return None
+
+    if name in MASK_EXACT_METRICS:
+        exact = MASK_EXACT_METRICS[name]
+        measured = MASK_MEASURED_KEYS[name]
+        m = row.get("metrics")
+        if not isinstance(m, dict) or set(m.keys()) != set(exact) | set(measured):
+            return "metrics_schema"
+        for key, want in exact.items():
+            if not (is_u32(m[key]) and m[key] == want):
+                return f"mask_{key}"
+        if not all(is_finite_number(m[key]) for key in measured):
+            return "mask_nonfinite"
+        if name == "ui_mask_gpu_rolloff":
+            for key, s in (("fullNits", 1.0), ("grayNits", 128.0 / 255.0), ("bothNits", 128.0 / 255.0),
+                           ("invertedNits", 127.0 / 255.0), ("inactiveNits", 0.0)):
+                if not (m[key] > 0.0 and abs(m[key] - mask_ref(s)) <= 0.75):
+                    return f"mask_{key}"
+            if abs(m["grayNits"] - m["bothNits"]) > 0.75:
+                return "mask_overlap_not_max"
+            if m["belowKneeDelta"] != 0.0:
+                return "mask_belowKneeDelta"
+        elif name == "ui_mask_preview_and_shots":
+            dimmed = 0.45 * mask_ref(1.0)
+            for key, want in (("tintR", dimmed), ("tintG", dimmed + 0.55 * 203.0), ("tintB", dimmed + 0.55 * 203.0)):
+                if not (m[key] > 0.0 and abs(m[key] - want) <= 0.5):
+                    return f"mask_{key}"
+        elif name == "ui_mask_live_repaint":
+            # At most a few presents can happen in the two seconds each step is given.
+            if not (is_u32(m["minPresentDelta"]) and 1 <= m["minPresentDelta"] <= 1000):
+                return "mask_minPresentDelta"
+        return None
+
     if name == "gpu_gamut_17cubed_hue_drift":
         m = row.get("metrics")
         if not isinstance(m, dict) or set(m.keys()) != {"samples", "negScrgb", "maxHueDriftDeg"}:
@@ -608,6 +748,93 @@ def validate_compound_metrics(name: str, row: dict) -> str | None:
         return None
 
     return None
+
+
+# UI mask rows: metrics with one accepted value, and the measured ones checked against formulas above.
+MASK_EXACT_METRICS: dict[str, dict[str, int]] = {
+    "ui_mask_decode_and_containment": {
+        "validGroups": 6, "rejectedGroups": 12, "gray": 128, "red": 54, "green": 182, "blue": 18,
+        "halfAlpha": 128, "transparent": 0, "escapedReads": 0},
+    "ui_mask_gpu_rolloff": {"uvGroups": 3, "fallbackOk": 1},
+    "ui_mask_preview_and_shots": {
+        "routes": 4, "cleanDiff": 0, "includedDiff": 0, "meterDiff": 0, "rawDiff": 0, "bypassDiff": 0},
+    "ui_mask_preset_v4": {
+        "legacyVersions": 3, "rejectedGroups": 8, "starters": 3, "roundTrip": 1, "missingRetained": 1,
+        "baselineOk": 1, "privateDefault": 1},
+    "ui_mask_live_repaint": {
+        "steps": 6, "contentUploads": 3, "freshDelta": 0, "generationDelta": 0, "hides": 0, "staleCommits": 0},
+}
+MASK_MEASURED_KEYS: dict[str, tuple[str, ...]] = {
+    "ui_mask_decode_and_containment": (),
+    "ui_mask_gpu_rolloff": ("fullNits", "grayNits", "bothNits", "invertedNits", "inactiveNits", "belowKneeDelta"),
+    "ui_mask_preview_and_shots": ("tintR", "tintG", "tintB"),
+    "ui_mask_preset_v4": (),
+    "ui_mask_live_repaint": ("minPresentDelta",),
+}
+
+
+# Rows that get every one-change forgery below, in the synthetic runs and in the real log.
+FORGED_ROWS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
+    **{name: (frozenset(exact), frozenset(MASK_MEASURED_KEYS[name])) for name, exact in MASK_EXACT_METRICS.items()},
+    "renofx_itm_curve_and_gamut": (frozenset(RENOFX_EXACT), frozenset(RENOFX_KEYS - set(RENOFX_EXACT))),
+}
+
+
+def row_forgeries(row: dict) -> list[tuple[str, dict]]:
+    """One-change forgeries of a valid UI mask or RenoFX ITM row. Every one of them must be rejected."""
+    name, good = row["test"], row["metrics"]
+    out: list[tuple[str, dict]] = []
+
+    def with_metric(label: str, key: str, value) -> None:
+        out.append((label, dict(row, metrics=dict(good, **{key: value}))))
+
+    out.append(("no_metrics", {k: v for k, v in row.items() if k != "metrics"}))
+    out.append(("skipped", dict(row, status="skip")))
+    out.append(("zero_actual", dict(row, actual=0)))
+    out.append(("bool_actual", dict(row, actual=True)))
+    out.append(("changed_limit", dict(row, limit=2)))
+    with_metric("extra_key", "extra", 1)
+    for key in good:
+        out.append((f"missing_{key}", dict(row, metrics={k: v for k, v in good.items() if k != key})))
+        for label, value in (("bool", True), ("bool_false", False), ("text", str(good[key])), ("null", None), ("list", [good[key]]),
+                             ("nan", float("nan")), ("infinite", float("inf")), ("negative", -1), ("u32_max", 0xFFFFFFFF),
+                             ("huge", 10 ** 350)):
+            with_metric(f"{label}_{key}", key, value)
+        if key in FORGED_ROWS[name][0]:
+            with_metric(f"off_by_one_{key}", key, good[key] + 1)
+            with_metric(f"float_{key}", key, float(good[key]))
+    twice = (1.0 - 128.0 / 255.0) * mask_ref(0.5) + 128.0 / 255.0 * cinf_rolloff_ref(mask_ref(0.5), 203.0)
+    targeted = {
+        "ui_mask_decode_and_containment": [
+            ("alpha_applied_twice", "halfAlpha", 64), ("outside_file_read", "escapedReads", 1),
+            ("reparse_file_accepted", "rejectedGroups", 11)],
+        "ui_mask_gpu_rolloff": [
+            ("dimmer_off", "fullNits", 1206.875), ("fallback_inverted", "inactiveNits", mask_ref(1.0)),
+            ("hard_clamp", "fullNits", 203.0), ("limited_twice", "bothNits", twice), ("dark_changed", "belowKneeDelta", 0.25)],
+        "ui_mask_preview_and_shots": [
+            ("tint_on_clean_shot", "cleanDiff", 36864), ("tint_missing_from_included_shot", "includedDiff", 36864),
+            ("tint_measured", "meterDiff", 512), ("before_changed", "rawDiff", 1), ("bypass_leak", "bypassDiff", 1),
+            ("tint_absent", "tintG", 0.45 * mask_ref(1.0))],
+        "ui_mask_preset_v4": [
+            ("version_dropped", "legacyVersions", 2), ("reference_lost", "missingRetained", 0),
+            ("shipped_default_changed", "privateDefault", 0), ("baseline_moved", "baselineOk", 0)],
+        "ui_mask_live_repaint": [
+            ("no_present", "minPresentDelta", 0), ("fresh_frame", "freshDelta", 1), ("stale_upload", "staleCommits", 1),
+            ("new_generation", "generationDelta", 1), ("overlay_hidden", "hides", 1)],
+        "renofx_itm_curve_and_gamut": [
+            ("neutral_error_over", "neutralMaxErr", 0.76), ("neutral_error_unmeasured", "neutralMaxErr", 0.0),
+            ("changed_below_start", "belowStartDelta", 0.0001), ("color_error_over", "colorMaxErr", 1.51),
+            ("color_error_unmeasured", "colorMaxErr", 0.0), ("red_not_lifted", "redNits", RENOFX_NITS["redStandardNits"]),
+            ("red_range_ignored", "redStandardNits", RENOFX_NITS["redNits"]),
+            ("boost_changes_brightness", "redNoBoostNits", RENOFX_NITS["redStandardNits"]),
+            ("blue_range_ignored", "blue2020Nits", RENOFX_NITS["blueP3Nits"]),
+            ("blue_p3_too_bright", "blueP3Nits", RENOFX_NITS["blue2020Nits"]), ("one_out_of_gamut", "oogCount", 1),
+            ("grid_not_covered", "samples", 4896), ("local_highlights_ignored", "hansLocalOk", 0),
+            ("mask_ignored", "maskOk", 0), ("preset_broken", "presetOk", 0)],
+    }
+    for label, key, value in targeted[name]:
+        with_metric(label, key, value)
+    return out
 
 
 def _parse_and_split_jsonl(stdout: str) -> tuple[list[dict] | None, dict | None, str | None]:
@@ -871,6 +1098,19 @@ def _default_metrics(name: str, actual) -> dict | None:
         return {"preservedPeak": 950.0, "preservedPaper": 165.0, "miniLedDimmer": 1, "miniLedAdapt": 1,
                 "miniLedAplFloor": 0.35, "oledDimmer": 0, "oledAdapt": 0, "refZeroExtras": 1,
                 "v1Loaded": 1, "v2Loaded": 1, "v3RoundTrip": 1, "badRejected": 11}
+    if name == "renofx_itm_curve_and_gamut":
+        return {"neutralMaxErr": 0.59, "belowStartDelta": 0.0, "colorMaxErr": 0.62, **RENOFX_NITS, **RENOFX_EXACT}
+    if name in MASK_EXACT_METRICS:
+        m: dict = dict(MASK_EXACT_METRICS[name])
+        if name == "ui_mask_gpu_rolloff":
+            m.update(fullNits=mask_ref(1.0), grayNits=mask_ref(128.0 / 255.0), bothNits=mask_ref(128.0 / 255.0),
+                     invertedNits=mask_ref(127.0 / 255.0), inactiveNits=mask_ref(0.0), belowKneeDelta=0.0)
+        elif name == "ui_mask_preview_and_shots":
+            dimmed = 0.45 * mask_ref(1.0)
+            m.update(tintR=dimmed, tintG=dimmed + 0.55 * 203.0, tintB=dimmed + 0.55 * 203.0)
+        elif name == "ui_mask_live_repaint":
+            m["minPresentDelta"] = 1
+        return m
     if name == "gpu_gamut_17cubed_hue_drift":
         return {"samples": 1000, "negScrgb": 1, "maxHueDriftDeg": actual}
     if name == "n7_topmost_boundary_placement":
@@ -1117,11 +1357,39 @@ def negative_harness_fixtures() -> list[str]:
 
     if validate_run(0, render(good + info), SELFTEST_RULES):
         wrong.append("complete_selftest_rejected")
+    if len(SELFTEST_RULES) != 105 or len(good) != 105 or len(SMOKE_RULES) != 18:
+        wrong.append("manifest_size")
     if validate_run(0, render(smoke_good), SMOKE_RULES):
         wrong.append("complete_smoke_rejected")
     good_ctl = render([fail_row] + good + info, failed=1)
     if validate_failure_control(1, good_ctl):
         wrong.append("valid_negctl_rejected")
+    if json.loads(good_ctl.splitlines()[-1])["run"] != 106:
+        wrong.append("negctl_size")
+
+    # UI mask and RenoFX ITM rows, one change at a time, in a normal run and in the deliberate-failure run.
+    by_name = {r["test"]: r for r in good}
+    v13 = [dict(r, actual=208, limit=208) if r["test"] == "shader_compile_and_abi_reflection" else r
+           for r in good_with_info if r["test"] != "renofx_itm_curve_and_gamut"]
+    v12 = [r for r in v13 if r["test"] not in MASK_EXACT_METRICS]
+    mask_cases = [("v12_log", v12, None), ("v12_summary", good_with_info, 99),
+                  ("v13_log", v13, None), ("v13_summary", good_with_info, 104),
+                  ("v13_row_missing", [r for r in good_with_info if r["test"] != "renofx_itm_curve_and_gamut"], None),
+                  ("v13_constant_buffer", v13 + [by_name["renofx_itm_curve_and_gamut"]], None)]
+    for name in FORGED_ROWS:
+        rest = [r for r in good_with_info if r["test"] != name]
+        mask_cases.append((f"{name}_omitted", rest, None))
+        mask_cases.append((f"{name}_duplicated", good_with_info + [by_name[name]], None))
+        mask_cases += [(f"{name}_{label}", rest + [forged], None) for label, forged in row_forgeries(by_name[name])]
+    for label, rows, run in mask_cases:
+        skipped = sum(1 for r in rows if r.get("status") == "skip")
+        try:
+            if not validate_run(0, render(rows, run=run, skipped=skipped), SELFTEST_RULES):
+                wrong.append(label)
+            if not validate_failure_control(1, render([fail_row] + rows, run=run, failed=1, skipped=skipped)):
+                wrong.append("negctl_" + label)
+        except Exception as exc:
+            wrong.append(f"{label}_raised_{type(exc).__name__}")
     return wrong
 
 
@@ -1237,6 +1505,22 @@ def forged_real_log_problems(rc: int, stdout: str,
         if d_idx is not None:
             zerod = re.sub(r'"ditherBinsFilled":[0-9]+', '"ditherBinsFilled":0', lines[d_idx])
             cases.append(("dither_zero_bins_real_log", with_line(d_idx, zerod)))
+        for name in FORGED_ROWS:
+            at = next((i for i, l in enumerate(lines) if f'"test":"{name}"' in l), None)
+            try:
+                real = strict_loads(lines[at]) if at is not None else None
+            except (ValueError, RecursionError, OverflowError):
+                real = None
+            if not isinstance(real, dict) or real.get("status") != "pass" or not isinstance(real.get("metrics"), dict):
+                accepted.append(name + "_not_found")
+                continue
+            if set(real["metrics"]) != FORGED_ROWS[name][0] | FORGED_ROWS[name][1]:
+                accepted.append(name + "_unexpected_metrics")
+                continue
+            cases.append((name + "_omitted", "\n".join(lines[:at] + lines[at + 1:])))
+            cases.append((name + "_duplicated", "\n".join(lines[:at + 1] + lines[at:])))
+            for label, forged_row in row_forgeries(real):
+                cases.append((f"{name}_{label}", with_line(at, json.dumps(forged_row, separators=(",", ":")))))
     else:
         for sname in ("smoke_wgc_frames", "smoke_presents", "smoke_dda_oracle_matches", "smoke_titled_resize_no_freeze"):
             s_idx = next((i for i, l in enumerate(lines) if f'"test":"{sname}"' in l), None)
@@ -1295,6 +1579,10 @@ def embedded_icc_problem() -> str:
         "Patrick Mours",
         "CInfinityRollOff",
         "RenoFX",
+        "CInfinityInverseTonemap",
+        "ApplyGamutExpansionGuardBT709",
+        "BlendHDRBoostGamutExpansion",
+        "Copyright (c) 2026 Carlos Lopez",
         "CIE 170-2:2015",
         "Stojkovic",
         "CurvedDesaturate",
@@ -1304,15 +1592,240 @@ def embedded_icc_problem() -> str:
     return ""
 
 
-def shipped_files() -> list[Path]:
-    return [p for p in ROOT.rglob("*")
-            if p.is_file() and p.relative_to(ROOT).parts[0].lower() not in UNSHIPPED_DIRS]
+def _is_link(path: str) -> bool:
+    tag = getattr(os.lstat(path), "st_reparse_tag", 0)
+    return os.path.islink(path) or tag == getattr(stat, "IO_REPARSE_TAG_MOUNT_POINT", 0xA0000003)
 
 
-def scan_privacy_and_cleanliness() -> list[str]:
+def shipped_files(root: Path = ROOT) -> list[Path]:
+    """Files that belong to the package. User folders are skipped before they are opened, and links are never followed."""
+    def unreadable(exc: OSError) -> None:
+        raise exc  # a shipped folder that cannot be listed must not pass as empty
+
+    found: list[Path] = []
+    for folder, dirnames, filenames in os.walk(root, topdown=True, onerror=unreadable, followlinks=False):
+        here = Path(folder)
+        if here == root:
+            dirnames[:] = [d for d in dirnames if d.lower() not in UNSHIPPED_DIRS]
+        dirnames[:] = [d for d in dirnames if not _is_link(os.path.join(folder, d))]
+        for name in filenames:
+            low = name.lower()
+            # The user's own presets, including the private copy of Default. Leftover temp files still count.
+            if (here.parent == root and here.name.lower() == "presets" and low.endswith(".json") and
+                    name != SHIPPED_PRESET and not low.startswith(".tmp_")):
+                continue
+            found.append(here / name)
+    return found
+
+
+def _redirected(path: Path, root: Path) -> bool:
+    """True for a link or junction of any kind, and for anything that resolves outside the package."""
+    info = os.lstat(path)
+    if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+        return True
+    real_root = os.path.normcase(os.path.realpath(root, strict=True))
+    real = os.path.normcase(os.path.realpath(path, strict=True))
+    return not real.startswith(os.path.join(real_root, ""))
+
+
+def shipped_preset_problem(root: Path = ROOT) -> str:
+    try:
+        # Checked before anything is opened: a valid preset somewhere else is not the shipped one.
+        if any(_redirected(p, root) for p in (root / "presets", root / "presets" / SHIPPED_PRESET)):
+            return "redirected"
+        data = (root / "presets" / SHIPPED_PRESET).read_bytes().replace(b"\r\n", b"\n")
+        preset = strict_loads(data.decode("utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return "unreadable"
+    if not isinstance(preset, dict) or type(preset.get("version")) is not int or preset["version"] != 3:
+        return "not_version_3"
+    if "uiMaskFile" in preset or "invertMask" in preset:
+        return "names_a_mask"
+    if preset.get("toneCurve") == "renofx" or any(k.startswith("renofx") for k in preset):
+        return "uses_a_newer_curve"
+    return "" if hashlib.sha256(data).hexdigest() == SHIPPED_PRESET_SHA256 else "content_changed"
+
+
+def tracked_user_files(listing: str) -> list[str]:
+    """User files in a NUL-delimited index listing. Windows ignores case in names, so this does too."""
+    found: list[str] = []
+    for path in filter(None, listing.split("\0")):
+        parts = path.lower().split("/")
+        own_preset = (len(parts) == 2 and parts[0] == "presets" and parts[1].endswith(".json") and
+                      parts[1] != SHIPPED_PRESET.lower())
+        temp_file = parts[-1].startswith(".tmp_") and parts[-1].endswith(".json")
+        if parts[0] in UNSHIPPED_DIRS or own_preset or temp_file:
+            found.append(path)
+    return found
+
+
+def _git_env() -> dict[str, str]:
+    """No inherited GIT_DIR, GIT_INDEX_FILE and so on: the index read must be the one in the folder."""
+    return {k: v for k, v in os.environ.items() if not k.upper().startswith("GIT_")}
+
+
+def tracked_runtime_problem(root: Path = ROOT, git: tuple[str, ...] = ("git",),
+                            timeout_s: float = 30) -> tuple[str | None, str]:
+    """(problem or None, what was checked). Only a source tree without .git may do without an index."""
+    if not os.path.lexists(root / ".git"):
+        return None, "archive_no_git"
+    try:
+        proc = subprocess.run([*git, "ls-files", "-z"], cwd=str(root), env=_git_env(), stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout_s)
+    except subprocess.TimeoutExpired:
+        return "git_timeout", "checkout"
+    except OSError:
+        return "git_unavailable", "checkout"
+    if proc.returncode != 0:
+        return "git_failed", "checkout"
+    extra = tracked_user_files(proc.stdout.decode("utf-8", errors="replace"))
+    return (f"{len(extra)} tracked" if extra else None), "checkout_index"
+
+
+def tracked_runtime_control_problem() -> str:
+    """Synthetic checkouts: each tracked user file is found, and no answer from Git is never a pass."""
+    user_files = ("MASKS/sentinel.png", "masks/sentinel.png", "Screenshots/sentinel.png", "__PyCache__/c.pyc",
+                  "presets/Default.local.json", "Presets/Mine.JSON", "presets/.tmp_1_2.json", "src/.TMP_3.json")
+    shipped = ("src/a.cpp", "presets/Default.json", "presets/readme.txt", "tools/masks/note.txt", "mask.png")
+    if tracked_user_files("\0".join(shipped) + "\0"):
+        return "shipped_entry_rejected"
+    for rel in user_files:
+        if tracked_user_files("\0".join((*shipped, rel)) + "\0") != [rel]:
+            return "entry_missed:" + rel
+    with tempfile.TemporaryDirectory(prefix="itm_index_") as tmp:
+        base = Path(tmp)
+        plain = base / "plain"
+        plain.mkdir()
+        if tracked_runtime_problem(plain, git=(str(base / "no_such_git.exe"),)) != (None, "archive_no_git"):
+            return "archive_not_recognized"
+        fake = base / "fake"
+        (fake / ".git").mkdir(parents=True)
+        for want, git in (("git_unavailable", (str(base / "no_such_git.exe"),)),
+                          ("git_failed", (sys.executable, "-c", "raise SystemExit(3)")),
+                          ("git_timeout", (sys.executable, "-c", "import time; time.sleep(20)"))):
+            if tracked_runtime_problem(fake, git=git, timeout_s=1 if want == "git_timeout" else 30)[0] != want:
+                return want + "_accepted"
+        worktree = base / "worktree"
+        worktree.mkdir()
+        (worktree / ".git").write_text("gitdir: missing\n", encoding="utf-8")
+        if tracked_runtime_problem(worktree, git=(str(base / "no_such_git.exe"),))[0] != "git_unavailable":
+            return "worktree_not_recognized"
+
+        def git_ok(repo: Path, *args: str) -> bool:
+            return subprocess.run(["git", *args], cwd=str(repo), env=_git_env(), stdin=subprocess.DEVNULL,
+                                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30).returncode == 0
+
+        # A real index as well. An archive may be checked on a machine without Git; a checkout may not.
+        if not os.path.lexists(ROOT / ".git"):
+            try:
+                subprocess.run(["git", "--version"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+            except OSError:
+                return ""
+        for i, rel in enumerate((None, "MASKS/sentinel.png", "Screenshots/sentinel.png", "presets/Default.local.json")):
+            repo = base / f"repo{i}"
+            for name in (*shipped, *((rel,) if rel else ())):
+                (repo / name).parent.mkdir(parents=True, exist_ok=True)
+                (repo / name).write_bytes(b"synthetic")
+            try:
+                staged = git_ok(repo, "init", "-q", "--template=") and git_ok(repo, "add", "-f", ".")
+            except (OSError, subprocess.SubprocessError):
+                staged = False
+            if not staged:
+                return "git_fixture_failed"
+            if tracked_runtime_problem(repo) != ("1 tracked" if rel else None, "checkout_index"):
+                return "index_control:" + (rel or "clean")
+    return ""
+
+
+def redirected_preset_control_problem() -> str:
+    """A junction to a folder with the genuine preset must be refused, as folder and as file."""
+    try:
+        genuine = (ROOT / "presets" / SHIPPED_PRESET).read_bytes()
+    except OSError:
+        return "unreadable"
+    with tempfile.TemporaryDirectory(prefix="itm_link_") as tmp:
+        base = Path(tmp)
+        real = base / "real" / "presets"
+        real.mkdir(parents=True)
+        (real / SHIPPED_PRESET).write_bytes(genuine)
+        if shipped_preset_problem(base / "real") != "":
+            return "ordinary_folder_rejected"
+        (base / "folder").mkdir()
+        (base / "leaf" / "presets").mkdir(parents=True)
+        for root, link in ((base / "folder", base / "folder" / "presets"),
+                           (base / "leaf", base / "leaf" / "presets" / SHIPPED_PRESET)):
+            try:
+                if os.name == "nt":
+                    import _winapi
+                    _winapi.CreateJunction(str(real), str(link))
+                else:
+                    os.symlink(real, link, target_is_directory=True)
+            except OSError:
+                return "junction_fixture_failed"
+            try:
+                if shipped_preset_problem(root) != "redirected":
+                    return "junction_followed:" + link.name
+            finally:
+                os.rmdir(link) if os.name == "nt" else os.unlink(link)  # the link only, never its target
+        if not (real / SHIPPED_PRESET).is_file():
+            return "junction_target_changed"
+    return ""
+
+
+def runtime_exclusion_problem() -> str:
+    """Synthetic package: the same private bytes must be ignored in user files and found in shipped ones."""
+    secret = b"synthetic-private-sentinel"
+    with tempfile.TemporaryDirectory(prefix="itm_scan_") as tmp:
+        root = Path(tmp)
+        for rel in ("src/a.cpp", "presets/Default.json", "tools/masks/note.txt", "README.md"):
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / rel).write_bytes(b"clean")
+        for rel in ("masks/user.png", "MASKS/deep/x.png", "Screenshots/s.png", "presets/Default.local.json",
+                    "presets/Mine.json", "__pycache__/c.pyc"):
+            (root / rel).parent.mkdir(parents=True, exist_ok=True)
+            (root / rel).write_bytes(secret)
+
+        def scan() -> list[str]:
+            return scan_privacy_and_cleanliness(root, [secret.decode()])
+
+        # A user folder that cannot even be opened: entering it at all is an error.
+        real_scandir = os.scandir
+
+        def guarded(path="."):
+            if Path(path).parent == root and Path(path).name.lower() in UNSHIPPED_DIRS:
+                raise PermissionError("entered an excluded folder")
+            return real_scandir(path)
+
+        os.scandir = guarded
+        try:
+            if scan():
+                return "user_file_scanned"
+        except PermissionError:
+            return "excluded_folder_entered"
+        finally:
+            os.scandir = real_scandir
+        # Excluded names count only at the top level, and only for the user's own files.
+        for rel in ("src/a.cpp", "presets/Default.json", "tools/masks/note.txt", "presets/readme.txt", "mask.png"):
+            before = (root / rel).read_bytes() if (root / rel).exists() else None
+            (root / rel).write_bytes(secret)
+            hits = scan()
+            if len(hits) != 1 or not hits[0].startswith("privacy:" + Path(rel).name + ":"):
+                return "shipped_file_missed:" + rel
+            if before is None:
+                (root / rel).unlink()
+            else:
+                (root / rel).write_bytes(before)
+        (root / "presets" / ".tmp_1_2.json").write_bytes(b"{}")
+        if scan() != ["artifact_residue:.tmp_1_2.json"]:
+            return "temp_file_missed"
+    return ""
+
+
+def scan_privacy_and_cleanliness(root: Path = ROOT, extra_tokens: list[str] | None = None) -> list[str]:
     issues: list[str] = []
     bad_exts = {".obj", ".pdb", ".ilk", ".map", ".csv", ".exp", ".lib"}
-    for p in shipped_files():
+    files = shipped_files(root)
+    for p in files:
         if p.suffix.lower() in bad_exts or p.name.startswith(".tmp_"):
             issues.append(f"artifact_residue:{p.name}")
 
@@ -1330,6 +1843,8 @@ def scan_privacy_and_cleanliness() -> list[str]:
         item = item.strip()
         if len(item) >= 3:
             tokens.append((item, False))
+    if extra_tokens is not None:
+        tokens = [(t, False) for t in extra_tokens]
 
     needles: list[tuple[str, bytes, bool]] = []
     for idx, (tok, is_user) in enumerate(tokens):
@@ -1349,11 +1864,11 @@ def scan_privacy_and_cleanliness() -> list[str]:
     ]
 
     # Scan ALL shipped files including verify_itm.py itself
-    for p in shipped_files():
+    for p in files:
         data = p.read_bytes()
         low = data.lower()
         for label, needle, is_user in needles:
-            if is_user and p == ROOT / "LICENSE":
+            if is_user and p == root / "LICENSE":
                 continue
             if needle and needle in low:
                 issues.append(f"privacy:{p.name}:{label}")
@@ -1385,6 +1900,12 @@ def main() -> int:
            f"manifest v{MANIFEST_VERSION}" if not accepted_forgeries else ",".join(accepted_forgeries))
     icc_problem = embedded_icc_problem()
     record("embedded_icc_profile_and_notices", not icc_problem, icc_problem or "4344 bytes, sha256 match")
+    preset_problem = shipped_preset_problem() or redirected_preset_control_problem()
+    record("shipped_default_preset_v3", not preset_problem, preset_problem or "version 3, sha256 match, not redirected")
+    tracked_problem, tracked_mode = tracked_runtime_problem()
+    exclusion_problem = runtime_exclusion_problem() or tracked_runtime_control_problem() or tracked_problem
+    record("runtime_files_excluded", not exclusion_problem,
+           exclusion_problem or f"masks, screenshots and user presets never opened or tracked, {tracked_mode}")
 
     rc, _, _ = run_cmd([str(EXE), "--invalid-flag"], timeout_s=15)
     record("invalid_cli_exit_2", rc == 2, f"rc={rc}")
@@ -1420,7 +1941,7 @@ def main() -> int:
 
     forged, zeroed = forged_real_log_problems(rc1, out1, SELFTEST_RULES) if run1_ok else (["run1_invalid"], 0)
     record("forged_real_log_mutations_rejected", not forged,
-           f"duplicate keys, stripped actual/limit/metrics, zeroed actual ({zeroed} rows one by one)"
+           f"duplicate keys, stripped actual/limit/metrics, zeroed actual ({zeroed} rows one by one), UI mask and RenoFX ITM rows"
            if not forged else ",".join(forged[:6]))
 
     if rows1 and rows2 and sum1 is not None and sum2 is not None:

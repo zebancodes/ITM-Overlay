@@ -9,11 +9,13 @@ namespace wgc_itm {
 
 std::atomic<int> ProfileTestHooks::failWrite{0};
 std::atomic<int> ProfileTestHooks::failHandleDispose{0};
+std::atomic<uint32_t> ProfileTestHooks::appFolderUses{0};
 std::atomic<void (*)(const std::wstring&)> ProfileTestHooks::onCleanupBeforeFallback{nullptr};
 
 namespace {
 
 constexpr size_t kMaxPresetBytes = 64u * 1024u;
+constexpr wchar_t kNameTaken[] = L"A preset with that name already exists. Use Save As again to replace it.";
 
 constexpr const char* kRequiredKeys[] = {
     "version",
@@ -40,6 +42,46 @@ constexpr const char* kVersion3Keys[] = {
     "aplFloor", "emissiveLift", "gamutTarget", "highlightSat",
     "specularBlowout", "localHighlights", "localHighlightFloor", "outputDither"
 };
+
+// Added in preset version 4. A version 3 preset must contain exactly v1 + v2 + v3 keys.
+constexpr const char* kVersion4Keys[] = {
+    "renofxStart", "renofxRamp", "renofxGamutExp", "uiMaskFile", "invertMask"
+};
+
+constexpr wchar_t kDefaultName[] = L"Default";
+constexpr wchar_t kDefaultOverrideFile[] = L"Default.local.json"; // not a valid preset name, so users cannot pick it
+
+bool IsDefaultName(const std::wstring& name) {
+    return _wcsicmp(name.c_str(), kDefaultName) == 0;
+}
+
+std::wstring JoinPath(const std::wstring& dir, const std::wstring& leaf) {
+    std::wstring path = dir;
+    if (!path.empty() && path.back() != L'\\') path.push_back(L'\\');
+    return path + leaf;
+}
+
+// Only "not found" counts as absent; anything unreadable is treated as existing.
+bool FileMayExist(const std::wstring& path, std::wstring* outActualLeaf = nullptr) {
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW(path.c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) {
+        const DWORD err = GetLastError();
+        return err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND;
+    }
+    FindClose(h);
+    if (outActualLeaf) *outActualLeaf = fd.cFileName;
+    return true;
+}
+
+std::wstring WriteLeaf(const std::wstring& name) {
+    return IsDefaultName(name) ? std::wstring(kDefaultOverrideFile) : name + L".json";
+}
+
+std::wstring ReadLeaf(const std::wstring& dir, const std::wstring& name) {
+    if (IsDefaultName(name) && !FileMayExist(JoinPath(dir, kDefaultOverrideFile))) return name + L".json";
+    return WriteLeaf(name);
+}
 
 bool IsReservedDeviceName(const std::wstring& upper) {
     static constexpr const wchar_t* kReserved[] = {
@@ -348,13 +390,15 @@ bool GetStringField(const winrt::Windows::Data::Json::JsonObject& obj, const wch
         outErr = std::wstring(L"Expected string for key: ") + key;
         return false;
     }
-    outVal = std::wstring(val.GetString());
+    const winrt::hstring text = val.GetString();
+    outVal.assign(text.data(), text.size()); // keeps an embedded NUL, so validation can refuse it
     return true;
 }
 
 } // namespace
 
 std::wstring ProfileStore::DefaultPresetsDir() {
+    ProfileTestHooks::appFolderUses.fetch_add(1, std::memory_order_relaxed);
     return GetExeDirectory() + L"presets";
 }
 
@@ -378,19 +422,18 @@ bool ProfileStore::IsValidPresetName(const std::wstring& name) {
 bool ProfileStore::PresetExists(const std::wstring& dir, const std::wstring& name, std::wstring* outActualName) {
     if (outActualName) *outActualName = name;
     if (!IsValidPresetName(name)) return false;
-    std::wstring path = dir;
-    if (!path.empty() && path.back() != L'\\') path.push_back(L'\\');
-    path += name + L".json";
-    WIN32_FIND_DATAW fd{};
-    HANDLE h = FindFirstFileW(path.c_str(), &fd);
-    if (h == INVALID_HANDLE_VALUE) {
-        const DWORD err = GetLastError();
-        return err != ERROR_FILE_NOT_FOUND && err != ERROR_PATH_NOT_FOUND;
+    if (IsDefaultName(name)) {
+        if (outActualName) *outActualName = kDefaultName;
+        return FileMayExist(JoinPath(dir, kDefaultOverrideFile)) || FileMayExist(JoinPath(dir, name + L".json"));
     }
-    FindClose(h);
-    const std::wstring actual = fd.cFileName;
+    std::wstring actual;
+    if (!FileMayExist(JoinPath(dir, name + L".json"), &actual)) return false;
     if (outActualName && actual.size() == name.size() + 5) *outActualName = actual.substr(0, name.size());
     return true;
+}
+
+std::wstring ProfileStore::LogicalName(const std::wstring& name) {
+    return IsDefaultName(name) ? std::wstring(kDefaultName) : name;
 }
 
 bool ProfileStore::ListPresets(const std::wstring& dir, std::vector<std::wstring>& outNames) {
@@ -406,9 +449,11 @@ bool ProfileStore::ListPresets(const std::wstring& dir, std::vector<std::wstring
     WIN32_FIND_DATAW fd{};
     HANDLE h = FindFirstFileW(pattern.c_str(), &fd);
     if (h == INVALID_HANDLE_VALUE) return true;
+    bool hasOverride = false;
     do {
         if (fd.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT)) continue;
         std::wstring fname = fd.cFileName;
+        hasOverride = hasOverride || _wcsicmp(fname.c_str(), kDefaultOverrideFile) == 0;
         if (fname.size() > 5 && _wcsicmp(fname.c_str() + fname.size() - 5, L".json") == 0) {
             std::wstring base = fname.substr(0, fname.size() - 5);
             if (IsValidPresetName(base)) {
@@ -417,6 +462,8 @@ bool ProfileStore::ListPresets(const std::wstring& dir, std::vector<std::wstring
         }
     } while (FindNextFileW(h, &fd));
     FindClose(h);
+    // Both files of Default are one entry, also when only the private one exists.
+    if (hasOverride && std::none_of(outNames.begin(), outNames.end(), IsDefaultName)) outNames.push_back(kDefaultName);
     std::sort(outNames.begin(), outNames.end());
     return true;
 }
@@ -449,7 +496,7 @@ bool ProfileStore::ParseJsonStrict(const std::string& utf8, Settings& outSetting
             return false;
         }
         const double verNum = verVal.GetNumber();
-        if (!std::isfinite(verNum) || (verNum != 1.0 && verNum != 2.0 && verNum != 3.0)) {
+        if (!std::isfinite(verNum) || (verNum != 1.0 && verNum != 2.0 && verNum != 3.0 && verNum != 4.0)) {
             outErr = L"Unsupported preset version";
             return false;
         }
@@ -461,6 +508,9 @@ bool ProfileStore::ParseJsonStrict(const std::string& utf8, Settings& outSetting
         }
         if (verNum >= 3.0) {
             for (const char* k : kVersion3Keys) expected.insert(k);
+        }
+        if (verNum >= 4.0) {
+            for (const char* k : kVersion4Keys) expected.insert(k);
         }
         for (const auto& k : keys) {
             if (expected.find(k) == expected.end()) {
@@ -492,6 +542,7 @@ bool ProfileStore::ParseJsonStrict(const std::string& utf8, Settings& outSetting
         if (!GetStringField(obj, L"toneCurve", str, outErr)) return false;
         if (str == L"smoothPQ") s.toneCurve = ToneCurve::SmoothPQ;
         else if (str == L"rational") s.toneCurve = ToneCurve::Rational;
+        else if (str == L"renofx" && verNum >= 4.0) s.toneCurve = ToneCurve::RenoFX;
         else { outErr = L"Invalid toneCurve"; return false; }
 
         if (!GetNumberField(obj, L"expansionStart", 0.20, 0.90, s.expansionStart, outErr)) return false;
@@ -569,6 +620,17 @@ bool ProfileStore::ParseJsonStrict(const std::string& utf8, Settings& outSetting
             if (!GetBoolField(obj, L"outputDither", s.outputDither, outErr)) return false;
         }
 
+        if (verNum >= 4.0) {
+            if (!GetNumberField(obj, L"renofxStart", 0.05, 0.60, s.renofxStart, outErr)) return false;
+            if (!GetNumberField(obj, L"renofxRamp", 0.25, 4.0, s.renofxRamp, outErr)) return false;
+            if (!GetNumberField(obj, L"renofxGamutExp", 0.0, 1.0, s.renofxGamutExp, outErr)) return false;
+            // The file itself may be missing; that is a mask warning later, not a preset error.
+            if (!GetStringField(obj, L"uiMaskFile", str, outErr)) return false;
+            if (!str.empty() && !TryMaskLeaf(str, s.uiMaskFile)) { outErr = L"Invalid uiMaskFile"; return false; }
+            if (!GetBoolField(obj, L"invertMask", s.invertMask, outErr)) return false;
+            if (s.uiMaskFile.empty() && s.invertMask) { outErr = L"invertMask needs a uiMaskFile"; return false; }
+        }
+
         if (marginWhiteDouble > peakDouble || s.marginWhiteNits > s.displayPeakNits) {
             outErr = L"Out-of-range value for key: marginWhiteNits (above displayPeakNits)";
             return false;
@@ -586,10 +648,13 @@ bool ProfileStore::ParseJsonStrict(const std::string& utf8, Settings& outSetting
 }
 
 std::string ProfileStore::SerializeJson(const Settings& inS) {
+    // Never written if it could not be read back: the name is the only free text in a preset.
+    if (!ValidStoredLeaf(inS.uiMaskFile) || (inS.uiMaskFile.empty() && inS.invertMask)) return {};
     Settings s = inS.Clamped();
     const char* eotfStr = (s.sourceEotf == SourceEotf::Gamma24) ? "gamma24"
                         : (s.sourceEotf == SourceEotf::Srgb) ? "srgb" : "gamma22";
-    const char* curveStr = (s.toneCurve == ToneCurve::Rational) ? "rational" : "smoothPQ";
+    const char* curveStr = (s.toneCurve == ToneCurve::Rational) ? "rational"
+                         : (s.toneCurve == ToneCurve::RenoFX) ? "renofx" : "smoothPQ"; // smoothPQ is PQ Quartic
     const char* adaptStr = (s.adaptation == AdaptationMode::SmoothAsymmetric) ? "smoothAsymmetric" : "off";
     const char* prevStr  = (s.preview == DebugMode::Split) ? "split"
                          : (s.preview == DebugMode::Heatmap) ? "heatmap"
@@ -612,9 +677,9 @@ std::string ProfileStore::SerializeJson(const Settings& inS) {
     };
 
     char buf[3072]{};
-    std::snprintf(buf, sizeof(buf),
+    const int written = std::snprintf(buf, sizeof(buf),
         "{\n"
-        "  \"version\": 3,\n"
+        "  \"version\": 4,\n"
         "  \"sourceEotf\": \"%s\",\n"
         "  \"targetGamma\": %s,\n"
         "  \"paperWhiteNits\": %s,\n"
@@ -659,7 +724,12 @@ std::string ProfileStore::SerializeJson(const Settings& inS) {
         "  \"specularBlowout\": %s,\n"
         "  \"localHighlights\": %s,\n"
         "  \"localHighlightFloor\": %s,\n"
-        "  \"outputDither\": %s\n"
+        "  \"outputDither\": %s,\n"
+        "  \"renofxStart\": %s,\n"
+        "  \"renofxRamp\": %s,\n"
+        "  \"renofxGamutExp\": %s,\n"
+        "  \"uiMaskFile\": \"%s\",\n"
+        "  \"invertMask\": %s\n"
         "}\n",
         eotfStr, f(s.targetGamma).c_str(), f(s.paperWhiteNits).c_str(), f(s.displayPeakNits).c_str(),
         f(s.saturation).c_str(), curveStr, f(s.expansionStart).c_str(), f(s.rationalShape).c_str(), adaptStr,
@@ -672,8 +742,10 @@ std::string ProfileStore::SerializeJson(const Settings& inS) {
         shotModeStr, shotSizeStr, b(s.shotIncludeHud),
         f(s.aplFloor).c_str(), f(s.emissiveLift).c_str(), gamutStr, f(s.highlightSat).c_str(),
         f(s.specularBlowout).c_str(), b(s.localHighlights), f(s.localHighlightFloor).c_str(),
-        b(s.outputDither));
-    return buf;
+        b(s.outputDither), f(s.renofxStart).c_str(), f(s.renofxRamp).c_str(), f(s.renofxGamutExp).c_str(),
+        s.uiMaskFile.bytes.data(), b(s.invertMask));
+    if (written <= 0 || static_cast<size_t>(written) >= sizeof(buf)) return {};
+    return std::string(buf, static_cast<size_t>(written));
 }
 
 bool ProfileStore::LoadPreset(const std::wstring& dir, const std::wstring& name,
@@ -682,9 +754,7 @@ bool ProfileStore::LoadPreset(const std::wstring& dir, const std::wstring& name,
         outErr = L"Invalid preset name";
         return false;
     }
-    std::wstring path = dir;
-    if (!path.empty() && path.back() != L'\\') path.push_back(L'\\');
-    path += name + L".json";
+    const std::wstring path = JoinPath(dir, ReadLeaf(dir, name));
     if (IsReparsePointOrEscape(dir, path)) {
         outErr = L"Preset path rejected (reparse/escape)";
         return false;
@@ -731,6 +801,11 @@ bool ProfileStore::SavePresetAtomic(const std::wstring& dir, const std::wstring&
         outErr = L"Settings out of valid range";
         return false;
     }
+    // Either file of Default counts as existing, though only the private one is ever written.
+    if (!replaceIfExists && IsDefaultName(name) && PresetExists(dir, name)) {
+        outErr = kNameTaken;
+        return false;
+    }
     CreateDirectoryW(dir.c_str(), nullptr);
     std::wstring fullBaseDir = NormalizeFullPath(dir);
     if (fullBaseDir.empty()) {
@@ -738,15 +813,15 @@ bool ProfileStore::SavePresetAtomic(const std::wstring& dir, const std::wstring&
         return false;
     }
     if (fullBaseDir.back() != L'\\') fullBaseDir.push_back(L'\\');
-    std::wstring fullFinalPath = NormalizeFullPath(fullBaseDir + name + L".json");
+    std::wstring fullFinalPath = NormalizeFullPath(fullBaseDir + WriteLeaf(name));
     if (fullFinalPath.empty() || IsReparsePointOrEscape(fullBaseDir, fullFinalPath)) {
         outErr = L"Preset destination rejected (reparse/escape)";
         return false;
     }
 
     std::string json = SerializeJson(s);
-    if (json.size() > kMaxPresetBytes) {
-        outErr = L"Serialized preset too large";
+    if (json.empty() || json.size() > kMaxPresetBytes) {
+        outErr = L"Serialized preset size invalid";
         return false;
     }
 
@@ -785,7 +860,7 @@ bool ProfileStore::SavePresetAtomic(const std::wstring& dir, const std::wstring&
     if (!RenamePresetHandle(h, fullFinalPath, replaceIfExists, rnErr)) {
         const bool collided = !replaceIfExists && (rnErr == ERROR_ALREADY_EXISTS || rnErr == ERROR_FILE_EXISTS);
         DisposePresetTempHandle(h, fullTmpPath, createdId, outErr,
-                                collided ? L"A preset with that name already exists. Use Save As again to replace it."
+                                collided ? kNameTaken
                                          : L"Failed replacing preset file atomically");
         return false;
     }

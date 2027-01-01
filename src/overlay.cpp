@@ -18,6 +18,8 @@ bool SameRect(const RECT& a, const RECT& b) {
     return a.left == b.left && a.top == b.top && a.right == b.right && a.bottom == b.bottom;
 }
 
+constexpr wchar_t kNoPresetsFolder[] = L"The presets folder is not available.";
+
 std::wstring StripStatePrefix(const std::wstring& reason) {
     static constexpr const wchar_t* kPrefixes[] = {
         L"Blocked: ",
@@ -327,6 +329,9 @@ void OverlayHost::ExecuteCommand(const HostCommand& cmd) {
         RequestVerifyTransport();
         break;
     case HostCommandType::EditSetting:
+        // A queued Invert click belongs to the file it was made for.
+        if (cmd.field == SettingField::InvertMask &&
+            (cmd.expectedMaskLeaf.empty() || !(cmd.expectedMaskLeaf == CurrentSettings().uiMaskFile))) break;
         EditSetting(cmd.field, cmd.op, cmd.value);
         break;
     case HostCommandType::CaptureScreenshot:
@@ -352,6 +357,15 @@ void OverlayHost::ExecuteCommand(const HostCommand& cmd) {
         break;
     case HostCommandType::DragDisplayPeak:
         DragDisplayPeak(cmd.gestureId, cmd.value, cmd.flag);
+        break;
+    case HostCommandType::CycleMask:
+        CycleMask(cmd.maskStep, cmd.maskCatalogSerial);
+        break;
+    case HostCommandType::RefreshMasks:
+        RefreshMasks();
+        break;
+    case HostCommandType::ToggleMaskOverlay:
+        ToggleMaskOverlay(cmd.expectedMaskLeaf, cmd.expectedMaskContentId, cmd.flag);
         break;
     }
 }
@@ -767,6 +781,14 @@ bool OverlayHost::Init(bool registerHotkeys) {
         return false;
     }
 
+    // Optional: HDR works without it, and Refresh tries again.
+    bool maskIo = false;
+    {
+        std::lock_guard<std::mutex> lock(shared_->mutex);
+        maskIo = shared_->enableMaskIo;
+    }
+    if (maskIo) RequestMask(MaskLeaf{}, true);
+
     PushUiSnapshot();
     return true;
 }
@@ -778,6 +800,8 @@ void OverlayHost::Shutdown() noexcept {
     showRevoked_ = true;
     HideOverlayImmediate();
     UnregisterConfiguredHotkeys();
+    ++maskRequestSerial_; // nothing still in flight can be adopted
+    if (maskWorker_) maskWorker_->SignalStop();
 
     if (renderLoop_) {
         renderLoop_->SignalStop();
@@ -795,6 +819,10 @@ void OverlayHost::Shutdown() noexcept {
         telemetryWorker_->SignalStop();
         JoinWithMessagePump(telemetryWorker_->ThreadHandle(), INFINITE);
         telemetryWorker_.reset();
+    }
+    if (maskWorker_) {
+        JoinWithMessagePump(maskWorker_->ThreadHandle(), INFINITE);
+        maskWorker_.reset();
     }
 
     if (overlayHwnd_ && IsWindow(overlayHwnd_)) {
@@ -817,6 +845,7 @@ void OverlayHost::Shutdown() noexcept {
 
 void OverlayHost::HideOverlayImmediate() {
     AssertOwnerThread();
+    shared_->testHideCalls.fetch_add(1, std::memory_order_relaxed);
     shared_->hostVisible.store(false, std::memory_order_release);
     if (overlayHwnd_ && IsWindow(overlayHwnd_)) {
         if (IsWindowVisible(overlayHwnd_) &&
@@ -1114,6 +1143,8 @@ bool OverlayHost::StartHdrTarget(HWND targetHwnd, bool allowSdrForSmoke,
     bool blockedByPositive = false;
     bool blockedByUnverifiedClear = false;
     bool cancelledShots = false;
+    const bool switchedTarget = target_.valid &&
+                                (target_.hwnd != id.hwnd || target_.pid != id.pid || target_.tid != id.tid);
     uint64_t newGen = 0;
 
     {
@@ -1202,6 +1233,7 @@ bool OverlayHost::StartHdrTarget(HWND targetHwnd, bool allowSdrForSmoke,
     }
 
     HideOverlayImmediate();
+    if (switchedTarget) ClearMaskOverlay(); // it was lined up on another window
     shared_->panicFlag.store(false, std::memory_order_release);
     shared_->verifyTransportRequest.store(false, std::memory_order_release);
     if (shared_->panicEvent) ResetEvent(shared_->panicEvent);
@@ -1349,6 +1381,7 @@ bool OverlayHost::AttachTarget(HWND targetHwnd, bool allowSdrForSmoke) {
     if (!sameTarget && !allowSdrForSmoke) {
         sourceAckSdr_ = false;
     }
+    if (target_.valid && !sameTarget) ClearMaskOverlay(); // it was lined up on another window
 
     // Hide first, then clear any stale alpha-0 state, so a re-attach never flashes opaque.
     HideOverlayImmediate();
@@ -1404,6 +1437,7 @@ void OverlayHost::DetachTarget(const std::wstring& reason) {
     AssertOwnerThread();
     CancelShotRequests(L"Screenshot cancelled: stopped");
     HideOverlayImmediate();
+    ClearMaskOverlay(); // the file and its data are kept
     const uint64_t none = 0;
     AdvanceGeneration(&none);
     target_ = {};
@@ -1486,9 +1520,16 @@ void OverlayHost::ToggleOverlay(uint64_t expectedAttachId) {
 void OverlayHost::ToggleSplitPreview() {
     AssertOwnerThread();
     Settings s{};
+    bool maskOverlay = false;
     {
         std::lock_guard<std::mutex> lock(shared_->mutex);
         s = shared_->settings;
+        maskOverlay = shared_->maskFrame.overlay;
+    }
+    if (maskOverlay && s.preview == DebugMode::Split) {
+        ClearMaskOverlay(); // Split was selected underneath: show it, and keep where it returns to
+        PushUiSnapshot();
+        return;
     }
     if (s.preview == DebugMode::Split) {
         s.preview = prevPreviewBeforeSplit_;
@@ -1496,7 +1537,7 @@ void OverlayHost::ToggleSplitPreview() {
         prevPreviewBeforeSplit_ = s.preview;
         s.preview = DebugMode::Split;
     }
-    ApplySettings(s, false);
+    ApplySettings(s, false, kMaskClearOverlay);
 }
 
 void OverlayHost::SetSourceAcknowledgedSdr(bool ack) {
@@ -1571,7 +1612,7 @@ void OverlayHost::RefreshWindowList() {
 void OverlayHost::RefreshPresets() {
     AssertOwnerThread();
     std::vector<std::wstring> names;
-    ProfileStore::ListPresets(PresetsDir(), names);
+    if (const std::wstring dir = PresetsDir(); !dir.empty()) ProfileStore::ListPresets(dir, names);
     if (names.empty()) names.push_back(L"Default");
     std::lock_guard<std::mutex> lock(shared_->mutex);
     shared_->presetNames = std::move(names);
@@ -1586,22 +1627,210 @@ std::wstring OverlayHost::PresetsDir() const {
     {
         std::lock_guard<std::mutex> lock(shared_->mutex);
         if (!shared_->testPresetsDir.empty()) return shared_->testPresetsDir;
+        if (!shared_->presetAppFolderIo) return {}; // a test without its own folder
     }
     return ProfileStore::DefaultPresetsDir();
 }
 
-void OverlayHost::ApplySettings(const Settings& s, bool replacesBaseline) {
+void OverlayHost::ApplySettings(const Settings& s, bool replacesBaseline, uint32_t maskApply) {
     AssertOwnerThread();
     if (!s.IsValid()) return;
     const Settings applied = s.Clamped();
+    const MaskLeaf& leaf = applied.uiMaskFile;
+    MaskPixels displaced; // released after the lock
+    bool leafChanged = false;
     {
         std::lock_guard<std::mutex> lock(shared_->mutex);
         shared_->settings = applied;
         ++shared_->settingsVersion;
         if (replacesBaseline) ++shared_->presetBaselineRevision;
+        // The name and what is drawn for it change in one step: no frame uses one file under another's name.
+        MaskFrameState& m = shared_->maskFrame;
+        leafChanged = !(m.leaf == leaf);
+        const bool overlay = m.overlay && !leaf.empty() && !(maskApply & kMaskClearOverlay);
+        if (leafChanged) {
+            m.leaf = leaf;
+            displaced = std::move(m.pixels);
+            m.pixels.reset();
+            m.contentId = ++maskContentSerial_;
+        }
+        if (leafChanged || overlay != m.overlay) ++m.revision;
+        m.overlay = overlay;
     }
-    presetDirty_ = !(applied == cleanSettings_); // returning to the saved values is clean again
+    presetDirty_ = !applied.PersistedEquals(cleanSettings_); // returning to the saved values is clean again
     if (shared_->renderCmdEvent) SetEvent(shared_->renderCmdEvent);
+    if (leafChanged) {
+        maskStatus_ = leaf.empty() ? MaskStatus::None : MaskStatus::Loading;
+        maskRefreshing_ = false;
+        RequestMask(leaf, false);
+    } else if ((maskApply & kMaskReload) && !leaf.empty()) {
+        maskRefreshing_ = true; // good data stays on screen until the new read finishes
+        RequestMask(leaf, false);
+    }
+    PushUiSnapshot();
+}
+
+bool OverlayHost::EnsureMaskWorker() {
+    if (maskWorker_ && maskWorker_->ThreadHandle() &&
+        WaitForSingleObject(maskWorker_->ThreadHandle(), 0) == WAIT_TIMEOUT) return true;
+    std::wstring dir;
+    {
+        std::lock_guard<std::mutex> lock(shared_->mutex);
+        if (!shared_->enableMaskIo) return false;
+        dir = shared_->testMasksDir;
+        if (dir.empty()) {
+            if (!shared_->maskAppFolderIo) return false; // a test without its own folder
+            const std::wstring exeDir = GetExeDirectory();
+            if (exeDir.empty()) return false;
+            dir = exeDir + L"masks";
+        }
+    }
+    maskWorker_ = std::make_unique<MaskWorker>(std::move(dir));
+    if (maskWorker_->Start()) return true;
+    maskWorker_.reset();
+    return false;
+}
+
+void OverlayHost::RequestMask(const MaskLeaf& leaf, bool createFolder) {
+    ++maskRequestSerial_;
+    if (EnsureMaskWorker() && maskWorker_->Submit({ maskRequestSerial_, leaf, createFolder || !maskScanned_ })) return;
+    // Without file access (every host that did not ask for it) a selected file is simply unavailable.
+    maskRefreshing_ = false;
+    if (leaf.empty()) {
+        bool wanted = false;
+        {
+            std::lock_guard<std::mutex> lock(shared_->mutex);
+            wanted = shared_->enableMaskIo;
+        }
+        maskStatus_ = wanted ? MaskStatus::WorkerFailed : MaskStatus::None;
+    } else {
+        PublishMaskContent(nullptr, MaskStatus::WorkerFailed);
+    }
+}
+
+void OverlayHost::PublishMaskContent(MaskPixels pixels, MaskStatus status) {
+    MaskPixels displaced;
+    {
+        std::lock_guard<std::mutex> lock(shared_->mutex);
+        MaskFrameState& m = shared_->maskFrame;
+        displaced = std::move(m.pixels);
+        m.pixels = std::move(pixels);
+        m.contentId = ++maskContentSerial_;
+        ++m.revision;
+        if (!m.pixels) m.overlay = false;
+    }
+    maskStatus_ = status;
+    maskRefreshing_ = false;
+    if (shared_->renderCmdEvent) SetEvent(shared_->renderCmdEvent);
+}
+
+void OverlayHost::ClearMaskOverlay() {
+    {
+        std::lock_guard<std::mutex> lock(shared_->mutex);
+        if (!shared_->maskFrame.overlay) return;
+        shared_->maskFrame.overlay = false;
+        ++shared_->maskFrame.revision;
+    }
+    if (shared_->renderCmdEvent) SetEvent(shared_->renderCmdEvent);
+}
+
+void OverlayHost::AdoptMaskCatalog(const std::shared_ptr<const MaskCatalog>& found) {
+    static const MaskCatalog kNone{};
+    const MaskCatalog& now = found ? *found : kNone; // the folder could not be read: offer nothing
+    if (now.leaves == maskCatalog_->leaves && now.truncated == maskCatalog_->truncated) return;
+    auto next = std::make_shared<MaskCatalog>(now);
+    next->serial = ++maskCatalogSerial_;
+    maskCatalog_ = std::move(next);
+}
+
+void OverlayHost::PollMask() {
+    bool changed = false;
+    MaskRenderResult feedback{};
+    MaskLeaf leaf{};
+    uint64_t contentId = 0;
+    bool hasPixels = false;
+    {
+        std::lock_guard<std::mutex> lock(shared_->mutex);
+        feedback = shared_->maskRender;
+        leaf = shared_->maskFrame.leaf;
+        contentId = shared_->maskFrame.contentId;
+        hasPixels = shared_->maskFrame.pixels != nullptr;
+    }
+    if (feedback.changes != maskRenderSeen_) {
+        maskRenderSeen_ = feedback.changes;
+        if (feedback.uploadFailed && feedback.contentId == contentId && hasPixels) {
+            // The decoded data stays for the next device or Refresh; until then nothing is masked.
+            maskStatus_ = MaskStatus::UploadFailed;
+            ClearMaskOverlay();
+            changed = true;
+        } else if (maskStatus_ == MaskStatus::UploadFailed && hasPixels) {
+            maskStatus_ = MaskStatus::Ready;
+            changed = true;
+        }
+    }
+
+    MaskResult r;
+    while (maskWorker_ && maskWorker_->TryTake(r)) {
+        if (r.serial != maskRequestSerial_ || !(r.leaf == leaf)) continue; // superseded, including A -> B -> A
+        maskScanned_ = true;
+        AdoptMaskCatalog(r.catalog);
+        if (leaf.empty()) {
+            maskStatus_ = r.status;
+            maskRefreshing_ = false;
+        } else {
+            PublishMaskContent(std::move(r.pixels), r.status);
+        }
+        changed = true;
+    }
+    if (changed) PushUiSnapshot();
+}
+
+void OverlayHost::CycleMask(int step, uint64_t catalogSerial) {
+    AssertOwnerThread();
+    if ((step != 1 && step != -1) || catalogSerial != maskCatalog_->serial) return;
+    Settings s = CurrentSettings();
+    const std::vector<MaskLeaf>& files = maskCatalog_->leaves;
+    // Ring position 0 is None. The position always comes from the selected name.
+    const auto at = std::find_if(files.begin(), files.end(), [&](const MaskLeaf& f) {
+        return !s.uiMaskFile.empty() && MaskLeafSameFile(f, s.uiMaskFile);
+    });
+    size_t next = 0; // a selected file that is not listed: either arrow first returns to None
+    if (s.uiMaskFile.empty() || at != files.end()) {
+        const size_t n = files.size() + 1;
+        const size_t pos = s.uiMaskFile.empty() ? 0 : static_cast<size_t>(at - files.begin()) + 1;
+        next = (pos + (step > 0 ? 1 : n - 1)) % n;
+    }
+    const MaskLeaf leaf = next == 0 ? MaskLeaf{} : files[next - 1];
+    if (leaf == s.uiMaskFile) return;
+    s.uiMaskFile = leaf;
+    if (leaf.empty()) s.invertMask = false;
+    ApplySettings(s, false);
+}
+
+void OverlayHost::RefreshMasks() {
+    AssertOwnerThread();
+    const MaskLeaf leaf = CurrentSettings().uiMaskFile;
+    maskRefreshing_ = true;
+    RequestMask(leaf, true);
+    PushUiSnapshot();
+}
+
+void OverlayHost::ToggleMaskOverlay(const MaskLeaf& expectedLeaf, uint64_t expectedContentId, bool onlyOff) {
+    AssertOwnerThread();
+    bool on = false;
+    {
+        std::lock_guard<std::mutex> lock(shared_->mutex);
+        MaskFrameState& m = shared_->maskFrame;
+        on = m.overlay;
+        if (!onlyOff && (!(m.leaf == expectedLeaf) || m.contentId != expectedContentId)) return; // another image by now
+        if (!on) {
+            if (onlyOff || !m.pixels || m.leaf.empty() || maskStatus_ == MaskStatus::UploadFailed) return;
+            m.overlay = true;
+            ++m.revision;
+        }
+    }
+    if (on) ClearMaskOverlay();
+    else if (shared_->renderCmdEvent) SetEvent(shared_->renderCmdEvent);
     PushUiSnapshot();
 }
 
@@ -1619,7 +1848,7 @@ void OverlayHost::UndoLastChange() {
     cleanSettings_ = u.cleanSettings;
     prevPreviewBeforeSplit_ = u.prevPreview;
     presetError_.clear();
-    ApplySettings(u.settings); // the restored baseline brings the matching dirty marker back with it
+    ApplySettings(u.settings, true, kMaskClearOverlay); // the restored baseline brings the matching dirty marker back with it
 }
 
 bool OverlayHost::FinishPresetOp(bool ok, const std::wstring& err, uint64_t opToken) {
@@ -1633,20 +1862,22 @@ bool OverlayHost::FinishPresetOp(bool ok, const std::wstring& err, uint64_t opTo
 bool OverlayHost::LoadPreset(const std::wstring& name, std::wstring& outErr, bool recordUndo, uint64_t opToken) {
     AssertOwnerThread();
     Settings loaded{};
-    if (!ProfileStore::LoadPreset(PresetsDir(), name, loaded, outErr)) {
+    const std::wstring dir = PresetsDir();
+    if (dir.empty()) outErr = kNoPresetsFolder;
+    if (dir.empty() || !ProfileStore::LoadPreset(dir, name, loaded, outErr)) {
         FinishPresetOp(false, outErr, opToken);
         PushUiSnapshot();
         return false;
     }
     // Reloading what is already active and unedited changes nothing, so it keeps the older undo step.
-    if (recordUndo && (!(loaded == CurrentSettings()) || _wcsicmp(name.c_str(), presetName_.c_str()) != 0)) {
+    if (recordUndo && (!loaded.PersistedEquals(CurrentSettings()) || _wcsicmp(name.c_str(), presetName_.c_str()) != 0)) {
         CaptureUndo();
     }
-    presetName_ = name;
+    presetName_ = ProfileStore::LogicalName(name);
     cleanSettings_ = loaded.Clamped();
     prevPreviewBeforeSplit_ = DebugMode::Off; // Split history belongs to the previous settings
     FinishPresetOp(true, {}, opToken);
-    ApplySettings(loaded);
+    ApplySettings(loaded, true, kMaskClearOverlay | kMaskReload); // an explicit Load always rereads the PNG
     return true;
 }
 
@@ -1658,14 +1889,16 @@ bool OverlayHost::SavePreset(const std::wstring& name, std::wstring& outErr, boo
     if (onlyIfActive && _wcsicmp(name.c_str(), presetName_.c_str()) != 0) {
         // A Load queued ahead of this Save would otherwise put its settings into the old file.
         outErr = L"Not saved: a different preset was loaded first. Click Save again.";
+    } else if (const std::wstring dir = PresetsDir(); dir.empty()) {
+        outErr = kNoPresetsFolder;
     } else {
-        ok = ProfileStore::SavePresetAtomic(PresetsDir(), name, cur, outErr, &lastSavedPreset_, replaceIfExists);
+        ok = ProfileStore::SavePresetAtomic(dir, name, cur, outErr, &lastSavedPreset_, replaceIfExists);
     }
     if (!FinishPresetOp(ok, outErr, opToken)) {
         PushUiSnapshot();
         return false;
     }
-    presetName_ = name;
+    presetName_ = ProfileStore::LogicalName(name);
     cleanSettings_ = cur;
     presetDirty_ = false;
     undo_ = {};
@@ -1681,10 +1914,10 @@ bool OverlayHost::SavePreset(const std::wstring& name, std::wstring& outErr, boo
 void OverlayHost::RestoreDefaults() {
     AssertOwnerThread();
     const Settings def{};
-    if (!(def == CurrentSettings())) CaptureUndo();
+    if (!def.PersistedEquals(CurrentSettings())) CaptureUndo();
     prevPreviewBeforeSplit_ = DebugMode::Off;
     presetError_.clear();
-    ApplySettings(def);
+    ApplySettings(def, true, kMaskClearOverlay);
 }
 
 void OverlayHost::ApplyStarter(DisplayStarter starter) {
@@ -1693,9 +1926,13 @@ void OverlayHost::ApplyStarter(DisplayStarter starter) {
     Settings s = before;
     s.ApplyDisplayStarter(starter);
     s = s.Clamped();
-    if (s == before) return;
+    if (s.PersistedEquals(before)) {
+        ClearMaskOverlay();
+        PushUiSnapshot();
+        return;
+    }
     CaptureUndo();
-    ApplySettings(s);
+    ApplySettings(s, true, kMaskClearOverlay);
 }
 
 void OverlayHost::MatchEdgeWhite() {
@@ -1749,8 +1986,8 @@ void OverlayHost::MatchDisplayPeak(uint64_t expectedAttachId, HWND hwnd, DWORD p
     const Settings before = CurrentSettings();
     Settings s = before;
     s.displayPeakNits = report.rawNits;
-    s = s.Clamped(); // also keeps Edge Limit at or below the new peak
-    if (s == before) {
+    s = s.Clamped(); // also keeps Limit at or below the new peak
+    if (s.PersistedEquals(before)) {
         PushUiSnapshot();
         return;
     }
@@ -1773,7 +2010,7 @@ void OverlayHost::DragDisplayPeak(uint64_t gestureId, float peakNits, bool cance
         return;
     }
     if (!continuing) peakDrag_ = { gestureId, s.displayPeakNits, s.marginWhiteNits, 0.0f, 0.0f };
-    // Always limited from the starting Edge Limit, so dragging back up restores it.
+    // Always limited from the starting Limit, so dragging back up restores it.
     s.displayPeakNits = peakNits;
     s.marginWhiteNits = peakDrag_.startEdge;
     s = s.Clamped();
@@ -2090,6 +2327,7 @@ void OverlayHost::Tick() {
         return;
     }
     DrainCommands();
+    PollMask(); // also while detached or hidden
 
     double nowMs = QpcNowMs();
 
@@ -2342,11 +2580,20 @@ void OverlayHost::PushUiSnapshot() {
     if (target_.valid) {
         snap.attachedLabel = target_.exeBaseName.empty() ? L"Attached window" : target_.exeBaseName;
     }
+    snap.maskCatalog = maskCatalog_;
+    snap.maskStatus = maskStatus_;
+    snap.maskRefreshing = maskRefreshing_;
 
     const double nowMs = QpcNowMs();
     {
         std::lock_guard<std::mutex> lock(shared_->mutex);
         snap.settings = shared_->settings;
+        const MaskFrameState& mask = shared_->maskFrame;
+        snap.maskUsable = !mask.leaf.empty() && mask.pixels && maskStatus_ != MaskStatus::UploadFailed;
+        snap.maskOverlay = mask.overlay;
+        snap.maskContentId = mask.contentId;
+        snap.maskWidth = mask.pixels ? mask.pixels->width : 0;
+        snap.maskHeight = mask.pixels ? mask.pixels->height : 0;
         if (ConflictMatches(shared_->conflict)) snap.conflict = shared_->conflict;
         snap.render = shared_->telemetry;
         if (!target_.valid || snap.render.generation < attachGeneration_) {

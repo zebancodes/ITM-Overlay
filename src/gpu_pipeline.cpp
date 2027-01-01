@@ -1,8 +1,10 @@
 #include "gpu_pipeline.h"
+#include "ui_mask.h"
 
 #include <d3dcompiler.h>
 #include <d3d11shader.h>
 #include <new>
+#include <utility>
 
 namespace wgc_itm {
 
@@ -266,10 +268,50 @@ bool GpuPipeline::VerifyShaderAbi(std::wstring& outErr) const {
         { "transport", 160 }, { "gamutTarget", 172 },
         { "emissiveLift", 176 }, { "highlightSat", 180 },
         { "specularBlowout", 184 }, { "localHighlightFloor", 188 },
-        { "hansW", 192 }, { "hansH", 196 }, { "pad1", 200 }, { "pad2", 204 }
+        { "hansW", 192 }, { "hansH", 196 }, { "maskActive", 200 }, { "maskInvert", 204 },
+        { "renofxStart", 208 }, { "renofxRamp", 212 }, { "renofxGamutExp", 216 }
     };
     for (const auto& m : kMembers) {
         if (!ReflectMemberOffset(cb, m.name, m.off, outErr)) return false;
+    }
+    return VerifyMaskBindings(psPresentBlob_.Get(), L"PS_ITM_Present", outErr) &&
+           VerifyMaskBindings(psCompositeBlob_.Get(), L"PS_AnalysisComposite", outErr);
+}
+
+// Both shaders that draw the final picture agree with the C++ side on FrameCB, t10 and s0.
+bool GpuPipeline::VerifyMaskBindings(ID3DBlob* blob, const wchar_t* shader, std::wstring& outErr) const {
+    auto fail = [&](const wchar_t* what) {
+        outErr = std::wstring(shader) + L": " + what;
+        return false;
+    };
+    ComPtr<ID3D11ShaderReflection> refl;
+    if (!blob || FAILED(D3DReflect(blob->GetBufferPointer(), blob->GetBufferSize(), __uuidof(ID3D11ShaderReflection),
+                                   reinterpret_cast<void**>(refl.GetAddressOf())))) {
+        return fail(L"reflection failed");
+    }
+    D3D11_SHADER_INPUT_BIND_DESC b{};
+    if (FAILED(refl->GetResourceBindingDescByName("FrameCB", &b)) || b.Type != D3D_SIT_CBUFFER || b.BindPoint != 0) {
+        return fail(L"FrameCB is not at b0");
+    }
+    ID3D11ShaderReflectionConstantBuffer* cb = refl->GetConstantBufferByName("FrameCB");
+    D3D11_SHADER_BUFFER_DESC sbd{};
+    if (!cb || FAILED(cb->GetDesc(&sbd)) || sbd.Size != sizeof(FrameCB)) return fail(L"FrameCB size mismatch");
+    if (!ReflectMemberOffset(cb, "margins", offsetof(FrameCB, marginTop), outErr) ||
+        !ReflectMemberOffset(cb, "maskActive", offsetof(FrameCB, maskActive), outErr) ||
+        !ReflectMemberOffset(cb, "maskInvert", offsetof(FrameCB, maskInvert), outErr) ||
+        !ReflectMemberOffset(cb, "renofxStart", offsetof(FrameCB, renofxStart), outErr) ||
+        !ReflectMemberOffset(cb, "renofxRamp", offsetof(FrameCB, renofxRamp), outErr) ||
+        !ReflectMemberOffset(cb, "renofxGamutExp", offsetof(FrameCB, renofxGamutExp), outErr)) {
+        return false;
+    }
+    b = {};
+    if (FAILED(refl->GetResourceBindingDescByName("tUiMask", &b)) || b.Type != D3D_SIT_TEXTURE || b.BindPoint != 10 ||
+        b.BindCount != 1 || b.Dimension != D3D_SRV_DIMENSION_TEXTURE2D) {
+        return fail(L"tUiMask is not one Texture2D at t10");
+    }
+    b = {};
+    if (FAILED(refl->GetResourceBindingDescByName("sLinear", &b)) || b.Type != D3D_SIT_SAMPLER || b.BindPoint != 0) {
+        return fail(L"sLinear is not at s0");
     }
     return true;
 }
@@ -342,6 +384,11 @@ bool GpuPipeline::CreateStaticState(std::wstring& outErr) {
         return false;
     }
 
+    // Bound whenever no mask applies. Without it this device draws unmasked and reports masks as failed.
+    static constexpr uint8_t kNoCoverage = 0;
+    CreateMaskTexture(1, 1, &kNoCoverage, testFailMaskFallback_, false, maskFallbackTex_, maskFallbackSrv_);
+    testFailMaskFallback_ = false;
+
     for (int i = 0; i < kStageRing; ++i) {
         D3D11_BUFFER_DESC sd{};
         sd.ByteWidth = sizeof(StateRecord);
@@ -402,13 +449,80 @@ bool GpuPipeline::Init(ID3D11Device* device, ID3D11DeviceContext* ctx, std::wstr
 
 void GpuPipeline::UnbindAll() noexcept {
     if (!ctx_) return;
-    ID3D11ShaderResourceView* nullSrvs[10] = {};
+    ID3D11ShaderResourceView* nullSrvs[11] = {}; // t0..t10
     ID3D11UnorderedAccessView* nullUavs[8] = {};
     ID3D11RenderTargetView* nullRtv[1] = {};
-    ctx_->CSSetShaderResources(0, 10, nullSrvs);
+    ctx_->CSSetShaderResources(0, static_cast<UINT>(std::size(nullSrvs)), nullSrvs);
     ctx_->CSSetUnorderedAccessViews(0, 8, nullUavs, nullptr);
-    ctx_->PSSetShaderResources(0, 10, nullSrvs);
+    ctx_->PSSetShaderResources(0, static_cast<UINT>(std::size(nullSrvs)), nullSrvs);
     ctx_->OMSetRenderTargets(1, nullRtv, nullptr);
+}
+
+bool GpuPipeline::CreateMaskTexture(uint32_t w, uint32_t h, const uint8_t* r8, bool failTexture, bool failView,
+                                    ComPtr<ID3D11Texture2D>& outTex, ComPtr<ID3D11ShaderResourceView>& outSrv) {
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = w;
+    td.Height = h;
+    td.MipLevels = 1;
+    td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R8_UNORM; // coverage as stored: never an sRGB view
+    td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_IMMUTABLE;
+    td.BindFlags = D3D11_BIND_SHADER_RESOURCE;
+    const D3D11_SUBRESOURCE_DATA init{ r8, w, 0 };
+    ComPtr<ID3D11Texture2D> tex;
+    ComPtr<ID3D11ShaderResourceView> srv;
+    if (failTexture || FAILED(device_->CreateTexture2D(&td, &init, tex.GetAddressOf())) ||
+        failView || FAILED(device_->CreateShaderResourceView(tex.Get(), nullptr, srv.GetAddressOf()))) {
+        CountFailure(failTexture || failView);
+        return false;
+    }
+    outTex = std::move(tex);
+    outSrv = std::move(srv);
+    return true;
+}
+
+void GpuPipeline::ReleaseMask() noexcept {
+    frameMaskSrv_ = nullptr;
+    maskSrv_.Reset();
+    maskTex_.Reset();
+    residentId_ = 0;
+    residentLeaf_ = {};
+    attemptedId_ = 0;
+    maskUploadFailed_ = false;
+}
+
+void GpuPipeline::SyncMask(const MaskFrameState& mask) {
+    frameMaskSrv_ = nullptr;
+    if (!initialized_) return;
+    if (mask.leaf.empty() || !mask.pixels || mask.contentId == 0) {
+        if (attemptedId_ != 0) ReleaseMask();
+        return;
+    }
+    if (mask.contentId == attemptedId_) return; // resident, or already failed on this device
+    ReleaseMask();
+    attemptedId_ = mask.contentId;
+    const DecodedMask& m = *mask.pixels;
+    const bool sane = MaskDimensionsOk(m.width, m.height) &&
+                      m.r8.size() == static_cast<size_t>(m.width) * m.height;
+    const bool failTexture = std::exchange(testFailMaskTexture_, 0) != 0;
+    const bool failView = std::exchange(testFailMaskView_, 0) != 0;
+    if (!sane || !maskFallbackSrv_ ||
+        !CreateMaskTexture(m.width, m.height, m.r8.data(), failTexture, failView, maskTex_, maskSrv_)) {
+        maskUploadFailed_ = true;
+        return;
+    }
+    residentId_ = mask.contentId;
+    residentLeaf_ = mask.leaf;
+    ++maskUploads_;
+}
+
+bool GpuPipeline::TestMaskSlotUnbound() const {
+    if (!ctx_) return false;
+    ComPtr<ID3D11ShaderResourceView> ps, cs;
+    ctx_->PSGetShaderResources(10, 1, ps.GetAddressOf());
+    ctx_->CSGetShaderResources(10, 1, cs.GetAddressOf());
+    return !ps && !cs;
 }
 
 void GpuPipeline::ReleaseHansResources() noexcept {
@@ -468,6 +582,13 @@ void GpuPipeline::Shutdown() noexcept {
     initialized_ = false;
     supportsTypedUav_ = false;
     ReleaseSizeDependent();
+    ReleaseMask();
+    maskFallbackSrv_.Reset();
+    maskFallbackTex_.Reset();
+    drawnMaskId_ = 0;
+    testFailMaskTexture_ = 0;
+    testFailMaskView_ = 0;
+    testForgeMaskInvert_ = false;
 
     for (int i = 0; i < kStageRing; ++i) {
         stateStage_[i].Reset();
@@ -762,6 +883,9 @@ FrameCB GpuPipeline::BuildFrameCB(const FrameRunParams& params, uint32_t tileCou
     cb.saturation = s.saturation;
     cb.expansionStart = s.expansionStart;
     cb.rationalShape = s.rationalShape;
+    cb.renofxStart = s.renofxStart;
+    cb.renofxRamp = s.renofxRamp;
+    cb.renofxGamutExp = s.renofxGamutExp;
     cb.split = s.split;
     cb.dt = std::isfinite(params.dtSeconds) ? std::max(0.0f, params.dtSeconds) : 0.0f;
     cb.rcasAmount = s.rcasAmount;
@@ -795,8 +919,8 @@ FrameCB GpuPipeline::BuildFrameCB(const FrameRunParams& params, uint32_t tileCou
     cb.localHighlightFloor = s.localHighlightFloor;
     cb.hansW = std::max(1u, (params.width + 3u) / 4u);
     cb.hansH = std::max(1u, (params.height + 3u) / 4u);
-    cb.pad1 = 0u;
-    cb.pad2 = 0u;
+    cb.maskActive = 0u; // only ExecuteFrame knows whether a matching mask is resident
+    cb.maskInvert = 0u;
     return cb;
 }
 
@@ -1253,12 +1377,12 @@ void GpuPipeline::DrawPresent(ID3D11RenderTargetView* rtv, ID3D11ShaderResourceV
     ID3D11RenderTargetView* rtvs[1] = { rtv };
     ID3D11ShaderResourceView* srvs[2] = { rawSrv_.Get(), filtered };
     ID3D11ShaderResourceView* stSrv[1] = { stateSrv_[stateIdx].Get() };
-    ID3D11ShaderResourceView* hSrv[1] = { hansOutSrv_.Get() };
+    ID3D11ShaderResourceView* hSrv[2] = { hansOutSrv_.Get(), frameMaskSrv_ }; // t9, t10
     ID3D11SamplerState* samps[1] = { linearClampSampler_.Get() };
     ctx_->OMSetRenderTargets(1, rtvs, nullptr);
     ctx_->PSSetShaderResources(0, 2, srvs);
     ctx_->PSSetShaderResources(3, 1, stSrv);
-    ctx_->PSSetShaderResources(9, 1, hSrv);
+    ctx_->PSSetShaderResources(9, 2, hSrv);
     ctx_->PSSetSamplers(0, 1, samps);
     ctx_->PSSetShader(psPresent_.Get(), nullptr, 0);
     ctx_->Draw(3, 0);
@@ -1270,10 +1394,14 @@ void GpuPipeline::DrawComposite(ID3D11RenderTargetView* rtv, ID3D11ShaderResourc
     ID3D11ShaderResourceView* rawSrv[2] = { rawSrv_.Get(), filtered };
     ID3D11ShaderResourceView* stSrv[1] = { stateSrv_[stateIdx].Get() };
     ID3D11ShaderResourceView* panel[4] = { srvFinal_.Get(), srvWave_.Get(), srvCie_.Get(), srvHud_.Get() };
+    ID3D11ShaderResourceView* mSrv[1] = { frameMaskSrv_ };
+    ID3D11SamplerState* samps[1] = { linearClampSampler_.Get() };
     ctx_->OMSetRenderTargets(1, rtvs, nullptr);
     ctx_->PSSetShaderResources(0, 2, rawSrv);
     ctx_->PSSetShaderResources(3, 1, stSrv);
     ctx_->PSSetShaderResources(4, 4, panel);
+    ctx_->PSSetShaderResources(10, 1, mSrv);
+    ctx_->PSSetSamplers(0, 1, samps);
     ctx_->PSSetShader(psComposite_.Get(), nullptr, 0);
     ctx_->Draw(3, 0);
     UnbindAll();
@@ -1550,6 +1678,16 @@ bool GpuPipeline::ExecuteFrame(const FrameRunParams& params, ID3D11RenderTargetV
 
     FrameCB cb = BuildFrameCB(params, tileCount_);
     if (!wantHans) cb.flags &= ~kFlagLocalHighlights;
+    // One decision for the whole frame: the resident mask must be the very one these settings name.
+    const bool maskOn = !es.uiMaskFile.empty() && maskSrv_ && params.maskContentId != 0 &&
+                        residentId_ == params.maskContentId && residentLeaf_ == es.uiMaskFile;
+    cb.maskActive = maskOn ? 1u : 0u;
+    cb.maskInvert = (maskOn && es.invertMask) ? 1u : 0u;
+    if (testForgeMaskInvert_ && !maskOn) cb.maskInvert = 1u;
+    frameMaskSrv_ = maskOn ? maskSrv_.Get() : maskFallbackSrv_.Get();
+    drawnMaskId_ = maskOn ? residentId_ : 0;
+    const uint32_t effectiveView = (maskOn && params.maskOverlay) ? kMaskOverlayView : static_cast<uint32_t>(es.preview);
+    cb.debugMode = effectiveView;
     // With the composite path, every preview and output dither are applied after analysis: measure the clean image.
     const uint32_t origFlags = cb.flags;
     if (composite) {
@@ -1559,7 +1697,8 @@ bool GpuPipeline::ExecuteFrame(const FrameRunParams& params, ID3D11RenderTargetV
     // Upload every constant before any GPU work: never execute shaders with stale constants.
     bool constantsOk = UpdateFrameCB(cb);
     if (constantsOk && composite) {
-        const AnalysisCB acb = BuildAnalysisCB(width_, height_, es);
+        AnalysisCB acb = BuildAnalysisCB(width_, height_, es);
+        acb.viewMode = effectiveView;
         constantsOk = UploadConstants(analysisCb_.Get(), &acb, sizeof(acb));
     }
     if (!constantsOk) {

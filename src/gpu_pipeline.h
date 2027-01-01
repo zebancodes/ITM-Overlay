@@ -63,7 +63,13 @@ struct FrameRunParams {
     uint64_t safetySubmission = 0; // 0 = let the pipeline number the frame
     const ShotCommitGuard* shotGuard = nullptr; // null only for offscreen callers
     uint32_t analysisEpoch = 0;
+    uint64_t maskContentId = 0; // the mask this frame's settings were published with
+    bool maskOverlay = false;
 };
+
+// Shader view after the saved DebugMode values: the temporary cyan mask view (VIEW_MASK).
+constexpr uint32_t kMaskOverlayView = 6u;
+static_assert(kMaskOverlayView == kDebugModeCount);
 
 class GpuPipeline {
 public:
@@ -80,6 +86,14 @@ public:
     bool CopyFromCapture(ID3D11Texture2D* srcTex, int cropX, int cropY, uint32_t width, uint32_t height, std::wstring& outErr);
     bool UploadRawPixels(const void* rgba16fData, uint32_t rowPitchBytes, uint32_t width, uint32_t height, std::wstring& outErr);
     bool ExecuteFrame(const FrameRunParams& params, ID3D11RenderTargetView* targetRtv, PipelineRunResult& outRes);
+
+    // Brings the GPU copy of the UI mask in line with `mask`. Each payload is tried once per device.
+    void SyncMask(const MaskFrameState& mask);
+    bool MaskUploadFailed() const { return maskUploadFailed_; }
+    bool MaskFallbackReady() const { return maskFallbackSrv_ != nullptr; }
+    uint64_t MaskUploads() const { return maskUploads_; }
+    uint64_t DrawnMaskId() const { return drawnMaskId_; } // content the last frame was masked with; 0 = none
+    const MaskLeaf& ResidentMaskLeaf() const { return residentLeaf_; }
 
     // Safety latch polling, independent of drawing. FlushSafety() blocks for the latest frame.
     SafetyReadResult PollStateStaging(bool flushIfPending = false);
@@ -101,6 +115,11 @@ public:
     void TestFailNextHudBuffer() { testFailHudBuffer_ = 1; }
     void TestFailNextTileBuffer() { testFailTileBuffer_ = 1; }
     void TestFailNextMetricsAlloc() { testFailMetricsAlloc_ = 1; }
+    void TestFailNextMaskTexture(bool fail = true) { testFailMaskTexture_ = fail ? 1 : 0; }
+    void TestFailNextMaskView() { testFailMaskView_ = 1; }
+    void TestFailMaskFallback() { testFailMaskFallback_ = true; } // before Init
+    void TestForgeMaskInvert(bool forge) { testForgeMaskInvert_ = forge; } // invert bit without an active mask
+    bool TestMaskSlotUnbound() const;
 
     static constexpr size_t kAnalysisBacklogCap = 64;
 
@@ -139,6 +158,8 @@ public:
     ID3D11Texture2D* StageATexture() const { return texA_.Get(); }
     ID3D11Texture2D* StageBTexture() const { return texB_.Get(); }
     ID3D11Device* Device() const { return device_.Get(); }
+    ID3D11Texture2D* WaveTexture() const { return texWave_.Get(); }
+    ID3D11Texture2D* CieTexture() const { return texCie_.Get(); }
 
     static bool LoadShaderSource(std::string& outSource, std::wstring& outErr);
     static FrameCB BuildFrameCB(const FrameRunParams& params, uint32_t tileCount);
@@ -174,6 +195,10 @@ private:
     void DrawPresent(ID3D11RenderTargetView* rtv, ID3D11ShaderResourceView* filtered, int stateIdx);
     void DrawComposite(ID3D11RenderTargetView* rtv, ID3D11ShaderResourceView* filtered, int stateIdx);
     void RunAnalysisPasses(uint32_t analysisEpoch);
+    bool CreateMaskTexture(uint32_t w, uint32_t h, const uint8_t* r8, bool failTexture, bool failView,
+                           ComPtr<ID3D11Texture2D>& outTex, ComPtr<ID3D11ShaderResourceView>& outSrv);
+    void ReleaseMask() noexcept;
+    bool VerifyMaskBindings(ID3DBlob* blob, const wchar_t* shader, std::wstring& outErr) const;
     bool CheckMemoryBudget(uint32_t w, uint32_t h, std::wstring& outErr) const;
 
     ComPtr<ID3D11Device> device_;
@@ -210,6 +235,23 @@ private:
     ComPtr<ID3D11PixelShader> psComposite_;
     ComPtr<ID3D11Buffer> analysisCb_;
     ComPtr<ID3D11SamplerState> linearClampSampler_;
+
+    // Custom UI mask: device-lifetime zero fallback plus the current payload (both immutable R8_UNORM).
+    ComPtr<ID3D11Texture2D> maskFallbackTex_;
+    ComPtr<ID3D11ShaderResourceView> maskFallbackSrv_;
+    ComPtr<ID3D11Texture2D> maskTex_;
+    ComPtr<ID3D11ShaderResourceView> maskSrv_;
+    uint64_t residentId_ = 0;  // content in maskTex_; 0 = none
+    MaskLeaf residentLeaf_{};
+    uint64_t attemptedId_ = 0; // last payload tried, successful or not
+    bool maskUploadFailed_ = false;
+    uint64_t maskUploads_ = 0;
+    uint64_t drawnMaskId_ = 0;
+    ID3D11ShaderResourceView* frameMaskSrv_ = nullptr; // what every draw of the current frame binds at t10
+    int testFailMaskTexture_ = 0;
+    int testFailMaskView_ = 0;
+    bool testFailMaskFallback_ = false;
+    bool testForgeMaskInvert_ = false;
 
     // Lazily created quarter-res HAnS local highlight resources
     uint32_t hansW_ = 0;

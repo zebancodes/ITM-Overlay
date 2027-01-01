@@ -48,7 +48,9 @@ INT_PTR CALLBACK SaveAsDlgProc(HWND hDlg, UINT msg, WPARAM wp, LPARAM lp) {
             std::wstring existing;
             const bool replaces = ProfileStore::PresetExists(ProfileStore::DefaultPresetsDir(), name, &existing);
             if (replaces) {
-                const std::wstring ask = L"Replace the existing preset \"" + existing + L"\"?";
+                const std::wstring ask = (existing == L"Default")
+                    ? std::wstring(L"Save your startup preset?")
+                    : L"Replace the existing preset \"" + existing + L"\"?";
                 if (MessageBoxW(hDlg, ask.c_str(), L"Confirm Overwrite",
                                 MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2) != IDYES) return TRUE;
             }
@@ -143,6 +145,9 @@ SettingField SliderField(UiControlId id) {
     case UiControlId::SldSpecularBlowout:     return SettingField::SpecularBlowout;
     case UiControlId::SldExpansionStart:      return SettingField::ExpansionStart;
     case UiControlId::SldRationalShape:       return SettingField::RationalShape;
+    case UiControlId::SldRenofxStart:         return SettingField::RenofxStart;
+    case UiControlId::SldRenofxRamp:          return SettingField::RenofxRamp;
+    case UiControlId::SldRenofxGamutExp:      return SettingField::RenofxGamutExp;
     case UiControlId::SldAplFloor:            return SettingField::AplFloor;
     case UiControlId::SldReleaseSec:          return SettingField::ReleaseSeconds;
     case UiControlId::SldLocalHighlightFloor: return SettingField::LocalHighlightFloor;
@@ -258,6 +263,7 @@ bool ControlStudio::CommandForClick(UiControlId id, HostCommand& out) {
     case UiControlId::ChkHudWave:         f = SettingField::ShowWaveform; break;
     case UiControlId::ChkHudCie:          f = SettingField::ShowCie; break;
     case UiControlId::ChkShotHud:         f = SettingField::ShotIncludeHud; break;
+    case UiControlId::ChkInvertMask:      f = SettingField::InvertMask; break;
     case UiControlId::CmbAdaptation:      f = SettingField::Adaptation; op = SettingOp::Cycle; break;
     case UiControlId::CmbSourceEotf:      f = SettingField::SourceEotfF; op = SettingOp::Cycle; break;
     case UiControlId::CmbGamutTarget:     f = SettingField::GamutTargetF; op = SettingOp::Cycle; break;
@@ -269,6 +275,60 @@ bool ControlStudio::CommandForClick(UiControlId id, HostCommand& out) {
     default: return false;
     }
     out = EditCommand(f, op, 0.0f);
+    return true;
+}
+
+ControlStudio::MaskIntent ControlStudio::MaskIntentOf(const UiStatusSnapshot& st) {
+    return { st.maskCatalog ? st.maskCatalog->serial : 0, st.settings.uiMaskFile, st.maskContentId };
+}
+
+bool ControlStudio::MaskIntentHolds(UiControlId id, const MaskIntent& pressed, const UiStatusSnapshot& fresh) {
+    const MaskIntent now = MaskIntentOf(fresh);
+    const bool sameFile = now.catalogSerial == pressed.catalogSerial && now.leaf == pressed.leaf;
+    switch (id) {
+    case UiControlId::BtnMaskPrev:
+    case UiControlId::BtnMaskNext:
+    case UiControlId::ChkInvertMask:
+        return sameFile;
+    case UiControlId::ChkMaskOverlay:
+        return sameFile && now.contentId == pressed.contentId;
+    default:
+        return true; // Refresh always acts on the latest selection
+    }
+}
+
+bool ControlStudio::MaskCommandForClick(UiControlId id, const UiStatusSnapshot& st, HostCommand& out) {
+    HostCommand c{};
+    c.maskCatalogSerial = st.maskCatalog ? st.maskCatalog->serial : 0;
+    c.expectedMaskLeaf = st.settings.uiMaskFile;
+    c.expectedMaskContentId = st.maskContentId;
+    switch (id) {
+    case UiControlId::BtnMaskPrev:
+    case UiControlId::BtnMaskNext:
+        c.type = HostCommandType::CycleMask;
+        c.maskStep = (id == UiControlId::BtnMaskPrev) ? -1 : 1;
+        break;
+    case UiControlId::BtnMaskRefresh:
+        c.type = HostCommandType::RefreshMasks;
+        break;
+    case UiControlId::ChkMaskOverlay:
+        c.type = HostCommandType::ToggleMaskOverlay;
+        break;
+    case UiControlId::ChkInvertMask:
+        c.type = HostCommandType::EditSetting;
+        c.field = SettingField::InvertMask;
+        c.op = SettingOp::Toggle;
+        break;
+    case UiControlId::CmbPreview:
+        // The temporary mask view is left first; the saved view underneath has not changed.
+        if (!st.maskOverlay) return false;
+        c.type = HostCommandType::ToggleMaskOverlay;
+        c.flag = true; // only turn off
+        break;
+    default:
+        return false;
+    }
+    out = c;
     return true;
 }
 
@@ -355,7 +415,7 @@ bool ControlStudio::IsControlEnabledFresh(UiControlId id,
     case UiControlId::MaxControlId:
         return false;
     default:
-        return UiRenderer::SettingControlEnabled(id, st.settings);
+        return UiRenderer::SettingControlEnabled(id, st);
     }
 }
 
@@ -568,7 +628,7 @@ void ControlStudio::ApplySliderAt(const UiControlItem& it, float xDip, bool fine
     if (field == SettingField::None) return;
     HostCommand c = EditCommand(field, SettingOp::Set, raw);
     if (field == SettingField::DisplayPeak) {
-        // Lowering Peak also lowers Edge Limit; the host remembers both until the drag ends.
+        // Lowering Peak also lowers Limit; the host remembers both until the drag ends.
         c.type = HostCommandType::DragDisplayPeak;
         c.gestureId = peakDragId_;
     }
@@ -620,7 +680,7 @@ void ControlStudio::StepFocusedSlider(int quarterSteps, bool toEdge, bool toMin)
     for (const auto& it : ui_.Items()) {
         if (it.id != focusedId_ || it.kind != UiControlKind::Slider || !it.enabled) continue;
         const SettingField field = SliderField(it.id);
-        if (field == SettingField::None) return;
+        if (field == SettingField::None || !ControlEnabledNow(it.id)) return;
         float val = toMin ? it.minVal : it.maxVal;
         if (toEdge) {
             keyOrigin_.Reset();
@@ -633,6 +693,28 @@ void ControlStudio::StepFocusedSlider(int quarterSteps, bool toEdge, bool toMin)
         dirty_ = true;
         return;
     }
+}
+
+bool ControlStudio::ControlEnabledNow(UiControlId id) const {
+    UiStatusSnapshot st{};
+    std::vector<WindowListEntry> wins;
+    std::vector<std::wstring> presets;
+    uint64_t panicEpoch = 0;
+    ReadFreshSnapshot(st, wins, presets, panicEpoch);
+    size_t sel = wins.size();
+    if (!FindWindowEntry(wins, selectedWinHwnd_, selectedWinPid_, selectedWinTid_, sel)) sel = wins.size();
+    return IsControlEnabledFresh(id, st, wins, sel, presets, st.hasUndo);
+}
+
+bool ControlStudio::CycleFocusedMask(int dir) {
+    if (focusedId_ != UiControlId::BtnMaskPrev && focusedId_ != UiControlId::BtnMaskNext) return false;
+    const auto& items = ui_.Items();
+    if (std::none_of(items.begin(), items.end(), [this](const UiControlItem& it) { return it.id == focusedId_; })) {
+        return false; // focus can outlive the page that held it
+    }
+    lastInputWasKeyboard_ = true;
+    HandleControlClick(dir < 0 ? UiControlId::BtnMaskPrev : UiControlId::BtnMaskNext, nullptr);
+    return true;
 }
 
 void ControlStudio::MoveFocus(int dir) {
@@ -713,6 +795,8 @@ void ControlStudio::HandleControlClick(UiControlId id, const PressedGesture* ges
             if (view_.shotOptionsOpen != gesture->shotDrawerOpen) {
                 return;
             }
+        } else if (!MaskIntentHolds(id, gesture->mask, st)) {
+            return; // another file, list or image since the press
         }
     }
 
@@ -736,8 +820,9 @@ void ControlStudio::HandleControlClick(UiControlId id, const PressedGesture* ges
         SendCmd(std::move(c));
     };
 
+    // Before the generic commands: an Invert edit must name its file, and Diagnostic View first leaves Mask Overlay.
     HostCommand edit{};
-    if (CommandForClick(id, edit)) {
+    if (MaskCommandForClick(id, st, edit) || CommandForClick(id, edit)) {
         SendCmd(std::move(edit));
         dirty_ = true;
         return;
@@ -948,7 +1033,7 @@ void ControlStudio::HandleControlClick(UiControlId id, const PressedGesture* ges
     case UiControlId::BtnPresetSave: {
         const std::wstring activeName = st.presetName;
         if (_wcsicmp(activeName.c_str(), L"Default") == 0) {
-            int ans = MessageBoxW(hwnd_, L"Overwrite the Default preset?", L"Confirm Overwrite",
+            int ans = MessageBoxW(hwnd_, L"Save your startup preset?", L"Confirm Save",
                                   MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2);
             if (ans != IDYES) break;
         }
@@ -1096,6 +1181,8 @@ LRESULT CALLBACK ControlStudio::WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             self->SetFocusedControl(id);
             if (item.kind == UiControlKind::Slider && !UiRenderer::SliderTrackHit(item, x)) {
                 self->dirty_ = true; // a click on the label or value only selects the row
+            } else if (item.kind == UiControlKind::Slider && !self->ControlEnabledNow(id)) {
+                self->dirty_ = true; // became unavailable after it was drawn
             } else if (item.kind == UiControlKind::Slider) {
                 ++self->peakDragId_;
                 self->draggingId_ = id;
@@ -1141,6 +1228,7 @@ LRESULT CALLBACK ControlStudio::WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 g.panicEpoch = panicEpoch;
                 g.shotDrawerOpen = self->view_.shotOptionsOpen;
                 g.attached = st.hasAttachedTarget;
+                g.mask = MaskIntentOf(st);
                 self->pressedId_ = id;
                 self->pressedRect_ = item.rect;
                 self->pressedGesture_ = g;
@@ -1225,7 +1313,7 @@ LRESULT CALLBACK ControlStudio::WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                     HostCommand c{};
                     c.type = HostCommandType::DragDisplayPeak;
                     c.gestureId = self->peakDragId_;
-                    c.flag = true; // cancel: restore Peak and Edge Limit together
+                    c.flag = true; // cancel: restore Peak and Limit together
                     self->SendCmd(std::move(c));
                     self->hasDragStart_ = false;
                 } else if (self->hasDragStart_ && field != SettingField::None) {
@@ -1256,6 +1344,7 @@ LRESULT CALLBACK ControlStudio::WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             self->MoveFocus(shift ? -1 : 1);
             return 0;
         }
+        if ((w == VK_LEFT || w == VK_RIGHT) && self->CycleFocusedMask(w == VK_LEFT ? -1 : 1)) return 0;
         if (w == VK_LEFT) {
             self->StepFocusedSlider(shift ? -1 : -4, false, false);
             return 0;

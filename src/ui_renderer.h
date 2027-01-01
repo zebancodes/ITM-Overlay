@@ -103,6 +103,14 @@ enum class UiControlId : uint32_t {
     CmbShotSize,
     ChkShotHud,
     BtnScreenshot,
+    BtnMaskPrev,
+    BtnMaskNext,
+    BtnMaskRefresh,
+    ChkInvertMask,
+    ChkMaskOverlay,
+    SldRenofxStart,
+    SldRenofxRamp,
+    SldRenofxGamutExp,
     MaxControlId
 };
 
@@ -226,6 +234,9 @@ public:
     static std::wstring FormatStatusBody(const UiStatusSnapshot& status, const PeakReadout& peak);
     // The one rule for controls that depend on another setting, used for drawing and for clicks.
     static bool SettingControlEnabled(UiControlId id, const Settings& s);
+    // The same rule with live state: adds the UI mask controls and what they share with edge dimming.
+    static bool SettingControlEnabled(UiControlId id, const UiStatusSnapshot& status);
+    static const wchar_t* MaskStatusNote(const UiStatusSnapshot& status);
     static bool ColorRangeHasNoEffect(const Settings& s);
     static UiControlId NextFocus(const std::vector<UiControlItem>& items, UiControlId current, int dir);
     static bool SliderTrackHit(const UiControlItem& it, float xDip); // where a drag may start
@@ -262,6 +273,8 @@ private:
     D2D1_RECT_F HelpBodyRect() const;
     bool VerifyHelpFits(const UiStatusSnapshot& status, std::wstring& outDetail);
     bool VerifyItemOrder(std::wstring& outDetail) const;
+    bool VerifyMaskLayouts(const std::vector<WindowListEntry>& windows, const std::vector<std::wstring>& presets,
+                           float widthDip, float heightDip, int& checkedCases, std::wstring& outDetail);
     void DrawLabel(const std::wstring& text, const D2D1_RECT_F& rect, ID2D1Brush* brush,
                    float startSz, float minSz, DWRITE_FONT_WEIGHT weight = DWRITE_FONT_WEIGHT_NORMAL,
                    DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_LEADING, bool ellipsize = false);

@@ -175,6 +175,7 @@ void RenderLoop::TearDownGpuObjects(bool keepDevice) noexcept {
         }
         PollScreenshot(true); // a frame already copied for a screenshot is still delivered
         DrainAnalysis(true);  // no completed frame's peak is dropped
+        ReportMask(0, false); // an upload result says nothing about the next device
     }
     shotReservation_.Release();
     lastHudText_.clear();
@@ -360,6 +361,7 @@ void RenderLoop::UpdateAnalysisHud(double nowMs) {
     HudData d{};
     d.curve = lastSettings_.toneCurve;
     d.view = lastSettings_.preview;
+    d.maskOverlay = lastMask_.overlay && lastMask_.pixels && !pipeline_.MaskUploadFailed();
     d.peakNits = effectiveHudPeak_;
     d.paperNits = lastSettings_.paperWhiteNits;
     d.sessionMaxCll = peaks_.maxCll;
@@ -381,6 +383,34 @@ void RenderLoop::UpdateAnalysisHud(double nowMs) {
         hudSerialUploaded_ = pipeline_.HudTextureSerial();
         // Repaint so even a completely static scene shows the new values at once.
         pendingSettingsRepaint_ = hasRawFrame_;
+    }
+}
+
+void RenderLoop::ReportMask(uint64_t contentId, bool uploadFailed) noexcept {
+    if (contentId == maskReportedId_ && uploadFailed == maskReportedFailed_) return;
+    maskReportedId_ = contentId;
+    maskReportedFailed_ = uploadFailed;
+    std::lock_guard<std::mutex> lock(shared_->mutex);
+    shared_->maskRender = { contentId, maskDeviceSerial_, uploadFailed, shared_->maskRender.changes + 1 };
+}
+
+// --selftest: reads two pixels of the finished frame. Published only once that frame is presented.
+void RenderLoop::SampleMaskProbe() {
+    maskProbe_ = {};
+    maskProbe_.contentId = pipeline_.DrawnMaskId();
+    maskProbe_.revision = lastMask_.revision;
+    maskProbe_.settingsVersion = lastSettingsVersion_;
+    maskProbe_.leafMatches = maskProbe_.contentId == 0 || pipeline_.ResidentMaskLeaf() == lastSettings_.uiMaskFile;
+    ComPtr<ID3D11Resource> res;
+    ComPtr<ID3D11Texture2D> tex;
+    presenter_.BackRtv()->GetResource(res.GetAddressOf());
+    std::vector<uint16_t> px;
+    uint32_t w = 0, h = 0;
+    if (!res || FAILED(res.As(&tex)) || !pipeline_.ReadbackTexture(tex.Get(), px, w, h) || w < 4 || h < 1) return;
+    for (int c = 0; c < 3; ++c) {
+        const size_t row = static_cast<size_t>(h / 2) * w;
+        maskProbe_.left[c] = DirectX::PackedVector::XMConvertHalfToFloat(px[(row + w / 4) * 4 + c]);
+        maskProbe_.right[c] = DirectX::PackedVector::XMConvertHalfToFloat(px[(row + w * 3 / 4) * 4 + c]);
     }
 }
 
@@ -567,11 +597,21 @@ void RenderLoop::Run() {
         GeometryCommand geom{};
         Settings settings{};
         uint64_t settingsVer = 0;
+        MaskFrameState mask;
+        bool maskChanged = false;
         {
             std::lock_guard<std::mutex> lock(shared_->mutex);
             geom = shared_->latestGeom;
             settings = shared_->settings;
             settingsVer = shared_->settingsVersion;
+            maskChanged = shared_->maskFrame.revision != lastMask_.revision;
+            if (maskChanged) mask = shared_->maskFrame;
+        }
+        if (maskChanged) {
+            // Redraw the frame already held: no new capture, generation or adaptation reset.
+            lastMask_ = std::move(mask);
+            lastHudMs_ = 0.0;
+            if (hasRawFrame_) pendingSettingsRepaint_ = true;
         }
 
         // Only an explicit new AttachTarget clears the safety latches, the recovery debt and
@@ -781,6 +821,7 @@ void RenderLoop::Run() {
                 continue;
             }
             pipelineAttachId_ = geom.attachId;
+            ++maskDeviceSerial_;
 
             shared_->renderHeartbeatTicks.store(QpcNowTicks(), std::memory_order_release);
             HRESULT presHr = S_OK;
@@ -1063,6 +1104,22 @@ void RenderLoop::Run() {
             pipeline_.UploadRawPixels(over.data(), geom.width * 8u, geom.width, geom.height, upErr);
         }
 
+        // Checked on every draw against what this device holds, so a rebuilt pipeline uploads again by itself.
+        const uint64_t uploadsBefore = pipeline_.MaskUploads();
+        pipeline_.TestFailNextMaskTexture(shared_->testInjectMaskUploadFail.load(std::memory_order_acquire) != 0);
+        pipeline_.SyncMask(lastMask_);
+        const bool uploaded = pipeline_.MaskUploads() != uploadsBefore;
+        if (uploaded) shared_->testMaskUploads.fetch_add(1, std::memory_order_relaxed);
+        ReportMask(lastMask_.pixels ? lastMask_.contentId : 0, pipeline_.MaskUploadFailed());
+        if (uploaded) {
+            // A large upload takes time. If anything changed meanwhile, start over with the latest state.
+            std::lock_guard<std::mutex> lock(shared_->mutex);
+            if (shared_->settingsVersion != lastSettingsVersion_ || shared_->maskFrame.revision != lastMask_.revision) {
+                pendingSettingsRepaint_ = true;
+                continue;
+            }
+        }
+
         FrameRunParams fp{};
         fp.width = geom.width;
         fp.height = geom.height;
@@ -1079,6 +1136,8 @@ void RenderLoop::Run() {
         fp.settings = lastSettings_;
         fp.latchBypass = attachmentBypassLatched_;
         fp.analysisEpoch = analysisEpoch_;
+        fp.maskContentId = lastMask_.contentId;
+        fp.maskOverlay = lastMask_.overlay;
         fp.safetyGeneration = activeGen_;
         fp.safetySubmission = ++submissionSerial_;
 
@@ -1149,6 +1208,9 @@ void RenderLoop::Run() {
             CancelShot(L"Screenshot failed: GPU surfaces unavailable");
         }
 
+        const bool probeMask = shared_->testMaskProbe.load(std::memory_order_acquire);
+        if (probeMask) SampleMaskProbe();
+
         bool occluded = false;
         HRESULT presHr = S_OK;
         bool injectedTearingFail = false;
@@ -1186,6 +1248,12 @@ void RenderLoop::Run() {
         if (presHr == S_OK) {
             ++presentedCount_;
             shared_->testPresentedCount.store(presentedCount_, std::memory_order_release);
+            if (probeMask) {
+                maskProbe_.presents = presentedCount_;
+                std::lock_guard<std::mutex> lock(shared_->mutex);
+                shared_->testMaskProbeSample = maskProbe_;
+                if (!maskProbe_.leafMatches) ++shared_->testMaskStaleCommits;
+            }
             if (presentFailCount_ > 0) {
                 presentFailCount_ = 0;
                 lastValidConsumeMs_ = QpcNowMs(); // the backoff is not a capture liveness stall

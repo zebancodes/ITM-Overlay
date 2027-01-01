@@ -5,6 +5,7 @@
 #include "render_loop.h"
 #include "telemetry.h"
 #include "screenshot.h"
+#include "ui_mask.h"
 
 namespace wgc_itm {
 
@@ -80,7 +81,9 @@ public:
     void RefreshWindowList();
     void RefreshPresets();
     // The dirty marker follows from the clean baseline. Single edits pass false, so a keyboard slider run survives them.
-    void ApplySettings(const Settings& s, bool replacesBaseline = true);
+    // A changed uiMaskFile is always published together with the matching mask state.
+    enum MaskApply : uint32_t { kMaskKeep = 0, kMaskClearOverlay = 1, kMaskReload = 2 };
+    void ApplySettings(const Settings& s, bool replacesBaseline = true, uint32_t maskApply = kMaskKeep);
     bool LoadPreset(const std::wstring& name, std::wstring& outErr, bool recordUndo = true, uint64_t opToken = 0);
     bool SavePreset(const std::wstring& name, std::wstring& outErr, bool replaceIfExists = true,
                     bool onlyIfActive = false, uint64_t opToken = 0);
@@ -96,6 +99,9 @@ public:
     void CaptureScreenshot(uint64_t expectedAttachId = 0);
     void CaptureScreenshotForAttach(uint64_t expectedAttachId);
     void ResetSessionMax();
+    void CycleMask(int step, uint64_t catalogSerial); // None and the listed files form one ring
+    void RefreshMasks();                              // rereads the folder and the selected file
+    void ToggleMaskOverlay(const MaskLeaf& expectedLeaf, uint64_t expectedContentId, bool onlyOff = false);
     void RevokeShowPermission(); // immediate and final: used on shutdown
 
     bool CanPublishActiveCapture() const;
@@ -139,7 +145,7 @@ private:
     void RefreshAttachedPeak();   // peak only: never hides the overlay or resets capture
     void RefreshListedOutputs();
     Settings CurrentSettings() const;
-    std::wstring PresetsDir() const;
+    std::wstring PresetsDir() const; // empty: this host may not touch presets
     void CaptureUndo();
     bool FinishPresetOp(bool ok, const std::wstring& err, uint64_t opToken);
     bool EnsureOverlayWindowCreated();
@@ -159,6 +165,12 @@ private:
     void OnValidatedFrame(uint64_t generation); // ready; ends device-loss recovery
     uint64_t AdvanceGeneration(const uint64_t* newAttachId = nullptr);
     void SuspendAfterShowFailure(const wchar_t* reason, bool countError = false, bool injected = false);
+    bool EnsureMaskWorker();
+    void RequestMask(const MaskLeaf& leaf, bool createFolder); // every request supersedes the last one
+    void PollMask();                // worker completions and render feedback
+    void ClearMaskOverlay();
+    void PublishMaskContent(MaskPixels pixels, MaskStatus status); // a new content ID, also for a clear
+    void AdoptMaskCatalog(const std::shared_ptr<const MaskCatalog>& found);
 
     std::shared_ptr<AppSharedState> shared_;
     DWORD ownerThreadId_ = 0;
@@ -245,7 +257,7 @@ private:
     };
     UndoState undo_{};
 
-    // Peak and Edge Limit as they were when the current Peak drag began.
+    // Peak and Limit as they were when the current Peak drag began.
     struct PeakDrag {
         uint64_t id = 0;
         float startPeak = 0.0f;
@@ -254,6 +266,17 @@ private:
         float lastEdge = 0.0f;
     };
     PeakDrag peakDrag_{};
+
+    // Custom UI mask. shared_->maskFrame is written only by this thread, under the shared lock.
+    std::unique_ptr<MaskWorker> maskWorker_;
+    uint64_t maskRequestSerial_ = 0; // latest request; any other completion is stale
+    uint64_t maskContentSerial_ = 0;
+    uint64_t maskCatalogSerial_ = 0;
+    uint64_t maskRenderSeen_ = 0;    // MaskRenderResult::changes already handled
+    std::shared_ptr<const MaskCatalog> maskCatalog_ = std::make_shared<MaskCatalog>();
+    MaskStatus maskStatus_ = MaskStatus::None;
+    bool maskRefreshing_ = false;
+    bool maskScanned_ = false;       // until a first scan finishes, every request may create the folder
 };
 
 } // namespace wgc_itm

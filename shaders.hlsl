@@ -1,6 +1,7 @@
 // Clean-room FP16 linear scRGB inverse tone mapper pipeline (HLSL SM5).
 // All image surfaces are DXGI_FORMAT_R16G16B16A16_FLOAT.
-// Contains protected luminance RCAS (adapted from AMD FidelityFX RCAS, MIT),
+// Contains protected luminance RCAS (adapted from AMD FidelityFX RCAS, MIT), the optional RenoFX ITM
+// curve (ported from RenoFX, MIT; see THIRD_PARTY_NOTICES.txt),
 // two-scale FP16 debanding, OKLab gamut mapping, TwoSum compensated reduction, and a
 // Lilium-style HDR analysis (metrics, PQ waveform, CIE 1976 u'v' diagram, false-color views).
 
@@ -12,6 +13,9 @@ static const uint FLAG_ANIMATE_TAPS  = 1u << 4;
 static const uint FLAG_MARGIN_DIMMER    = 1u << 5;
 static const uint FLAG_LOCAL_HIGHLIGHTS = 1u << 6;
 static const uint FLAG_OUTPUT_DITHER    = 1u << 7;
+
+// Temporary view after the six saved ones: cyan where the custom UI mask applies.
+static const uint VIEW_MASK = 6u;
 
 cbuffer FrameCB : register(b0) {
     uint width, height, frameIndex, flags;                                  // row 0  (0..15)
@@ -26,7 +30,8 @@ cbuffer FrameCB : register(b0) {
     float aplLow, aplHigh, aplFloor, hdrRatio;                              // row 9  (144..159)
     uint transport, freshFrame, sourceMode, gamutTarget;                    // row 10 (160..175)
     float emissiveLift, highlightSat, specularBlowout, localHighlightFloor; // row 11 (176..191)
-    uint hansW, hansH, pad1, pad2;                                          // row 12 (192..207)
+    uint hansW, hansH, maskActive, maskInvert;                              // row 12 (192..207)
+    float renofxStart, renofxRamp, renofxGamutExp, padReno;                 // row 13 (208..223)
 };
 
 struct TileRecord {
@@ -105,6 +110,7 @@ Texture2D<uint> tCie : register(t6);
 Texture2D<float4> tHud : register(t7);
 StructuredBuffer<LiliumTile> tLiliumTiles : register(t8);
 Texture2D<float4> tHans : register(t9);
+Texture2D<float> tUiMask : register(t10);
 SamplerState sLinear : register(s0);
 
 RWStructuredBuffer<LiliumTile> uLiliumTiles : register(u3);
@@ -953,10 +959,15 @@ float3 TargetTo2020(float3 v, uint target) {
     return v;
 }
 
-float3 MapGamutTarget(float3 rel709, float tone, float W) {
+// Vibrance plus Highlight Color Boost for one pixel. Exactly Vibrance up to Normal White.
+float EffectiveSaturation(float tone, float W) {
     float stops = max(0.0f, log2(max(tone, 1e-6f) / max(W, 1.0f)));
     float taper = 1.0f / (1.0f + 0.35f * stops * stops);
-    float effSat = saturation + highlightSat * smoothstep(0.0f, 1.0f, stops) * taper;
+    return saturation + highlightSat * smoothstep(0.0f, 1.0f, stops) * taper;
+}
+
+float3 MapGamutTarget(float3 rel709, float tone, float W) {
+    float effSat = EffectiveSaturation(tone, W);
 
     float3 directTarget = (gamutTarget == 0u) ? rel709
                         : (gamutTarget == 1u) ? MulUnitSum(M_709_TO_P3, rel709)
@@ -1018,6 +1029,107 @@ float3 MapGamutTarget(float3 rel709, float tone, float W) {
     return saturate(TargetTo2020(saturate(candidate), gamutTarget));
 }
 
+// ============================================================================
+// RenoFX ITM (curve == 2). Ported from RenoFX, MIT License, Copyright (c) 2026 Carlos Lopez:
+// https://github.com/clshortfuse/renofx at commit 0d2c6668 (see THIRD_PARTY_NOTICES.txt).
+// ============================================================================
+// Working space of the curve: D65, encloses Display P3. Rows sum to 1, so grays stay gray.
+static const float3x3 BT709_TO_ITM = float3x3(
+    0.661046094f, 0.268235362f, 0.070718544f,
+    0.072510637f, 0.917026049f, 0.010463314f,
+    0.021325392f, 0.089591028f, 0.889083580f
+);
+static const float3x3 ITM_TO_BT709 = float3x3(
+     1.565554472f, -0.446280922f, -0.119273550f,
+    -0.123504301f,  1.126943255f, -0.003438953f,
+    -0.025105835f, -0.102855222f,  1.127961057f
+);
+
+// CInfinityTransition: 0 to 1 with every derivative zero at both ends.
+float RenoFxTransition(float t) {
+    if (t <= 0.0f) return 0.0f;
+    if (t >= 1.0f) return 1.0f;
+    return rcp(1.0f + exp2(clamp((1.0f - 2.0f * t) / max(t * (1.0f - t), 1e-12f), -80.0f, 80.0f)));
+}
+
+// CInfinityInverseTonemap with input peak 1: identity up to start, then a smooth rise to peakMult at 1.
+float RenoFxCurve1(float x, float peakMult, float start, float ramp) {
+    if (x <= start || peakMult <= 1.0f) return x;
+    if (x >= 1.0f) return x * peakMult;
+    float r = max(1.0f - start, 1e-6f);
+    float L = max(peakMult - start, r + 1e-6f);
+    float u = (x - start) / r;
+    float s = 1.0f - r / L;
+    float p = rcp(max(ramp, 1e-3f));
+    float onset = RenoFxTransition(min(u * 4.0f, 1.0f));
+    return start + (r * u) / max(1.0f - s * SafePow(u, p) * onset, r / L);
+}
+
+// ApplyCInfinityInverseTonemapYf: the same curve on brightness alone, color ratios unchanged.
+float3 RenoFxApplyYf(float3 lin709, float peakMult, float start, float ramp, float avail) {
+    float y = max(dot(lin709, LUMA_YF), 0.0f);
+    if (y <= 1e-6f) return lin709;
+    return lin709 * (lerp(y, RenoFxCurve1(y, peakMult, start, ramp), avail) / y);
+}
+
+float3 BT709ToGamutTarget(float3 c) {
+    if (gamutTarget == 0u) return c;
+    if (gamutTarget == 1u) return MulUnitSum(M_709_TO_P3, c);
+    return MulUnitSum(RGB709_TO_2020, c);
+}
+
+// GamutSmoothUnitLimit: about demand while small, never above 1. Below 1e-3 the direct form loses
+// precision, so its Taylor expansion takes over there.
+float RenoFxGamutSmoothUnitLimit(float demand) {
+    const float sharpness = 16.0f;
+    const float zeroOffset = 1.0f - log2(1.0f + exp2(sharpness)) / sharpness;
+    float nearZero = 0.0f;
+    if (demand < 1e-3f) {
+        const float originSlope = rcp(1.0f + exp2(-sharpness));
+        nearZero = demand * originSlope * (1.0f - 0.5f * sharpness * log(2.0f) * (1.0f - originSlope) * demand)
+                 / (1.0f - zeroOffset);
+        if (demand <= 1e-4f) return nearZero;
+    }
+    float limited = 1.0f - log2(1.0f + exp2(sharpness * (1.0f - demand))) / sharpness;
+    float mapped = (limited - zeroOffset) / (1.0f - zeroOffset);
+    if (demand >= 1e-3f) return mapped;
+    return lerp(nearZero, mapped, RenoFxTransition((demand - 1e-4f) / 9e-4f));
+}
+
+// ApplyGamutExpansionGuardBT709: eases target709 back toward ref709 before a channel of the chosen
+// Color Range would turn negative.
+float3 RenoFxGamutExpansionGuard(float3 target709, float3 ref709) {
+    float3 origin = BT709ToGamutTarget(ref709);
+    float3 delta = BT709ToGamutTarget(target709 - ref709);
+    float floorEps = max(Max3(origin), 1e-6f) * 1e-5f;
+    float demand = Max3(max(-delta, 0.0f) / (max(origin, 0.0f) + floorEps));
+    if (demand <= 0.0f) return target709;
+    return lerp(ref709, target709, RenoFxGamutSmoothUnitLimit(demand) / demand);
+}
+
+// BlendHDRBoostGamutExpansion: how much of the added color is kept. The added brightness always is.
+float3 RenoFxBlendGamutExpansion(float3 src709, float3 boosted709, float amount) {
+    float srcYf = dot(src709, LUMA_YF);
+    float boostedYf = dot(boosted709, LUMA_YF);
+    if (srcYf <= 1e-6f || boostedYf <= 1e-6f) return boosted709;
+    float stops = log2(max(boostedYf / srcYf, 1.0f));
+    float w = rcp(1.0f + 0.35f * stops * stops);
+    return lerp(src709 * (boostedYf / srcYf), boosted709, saturate(amount) * w);
+}
+
+// A whole colored pixel, relative to Normal White. avail is the share of the boost that Smart Local
+// Highlights leaves available.
+float3 RenoFxExpand(float3 src709, float peakMult, float avail) {
+    float3 itm = max(MulUnitSum(BT709_TO_ITM, src709), 0.0f);
+    if (Max3(itm) <= renofxStart) return src709; // the curve is the identity for every channel
+    float3 curved = float3(RenoFxCurve1(itm.r, peakMult, renofxStart, renofxRamp),
+                           RenoFxCurve1(itm.g, peakMult, renofxStart, renofxRamp),
+                           RenoFxCurve1(itm.b, peakMult, renofxStart, renofxRamp));
+    float3 boosted = MulUnitSum(ITM_TO_BT709, lerp(itm, curved, avail));
+    boosted = RenoFxGamutExpansionGuard(boosted, RenoFxApplyYf(src709, peakMult, renofxStart, renofxRamp, avail));
+    return RenoFxBlendGamutExpansion(src709, boosted, renofxGamutExp);
+}
+
 // Optional sub-LSB decorrelated triangular-PDF output dithering (strictly gated on yNits > 0 so OLED pure black stays exact 0).
 float3 ApplyOutputDither(float3 outC, int2 ipos) {
     float yNits = Max3(outC) * 80.0f;
@@ -1072,24 +1184,30 @@ float MarginAxisMask(float m, float d, float f) {
     return (m <= 1e-4f) ? 0.0f : (1.0f - smoothstep(max(0.0f, m - f), m, d));
 }
 
-float3 ApplyMarginDimmer(float3 nits2020, float2 uv, float P) {
+// Coverage of the user's PNG at this pixel; the whole map is stretched over the whole picture.
+float CustomMask(float2 uv) {
+    [branch] if (maskActive == 0u) return 0.0f;
+    float s = saturate(tUiMask.SampleLevel(sLinear, uv, 0.0f));
+    return (maskInvert != 0u) ? (1.0f - s) : s;
+}
+
+// Coverage of the four dimmed borders.
+float EdgeMask(float2 uv) {
+    if ((flags & FLAG_MARGIN_DIMMER) == 0u) return 0.0f;
     float4 d = float4(uv.y, 1.0f - uv.y, uv.x, 1.0f - uv.x);
-    float m0 = MarginAxisMask(margins.x, d.x, feather);
-    float m1 = MarginAxisMask(margins.y, d.y, feather);
-    float m2 = MarginAxisMask(margins.z, d.z, feather);
-    float m3 = MarginAxisMask(margins.w, d.w, feather);
-    float mask = max(max(m0, m1), max(m2, m3));
+    return max(max(MarginAxisMask(margins.x, d.x, feather), MarginAxisMask(margins.y, d.y, feather)),
+               max(MarginAxisMask(margins.z, d.z, feather), MarginAxisMask(margins.w, d.w, feather)));
+}
+
+// One highlight roll-off for borders and PNG together, weighted by the stronger coverage.
+float3 ApplyMarginDimmer(float3 nits2020, float mask, float P) {
     if (mask <= 0.0f) return nits2020;
-
     float M = clamp(marginWhite, 80.0f, P);
-    if (M >= P) return nits2020;
-
     float x = Max3(nits2020);
-    if (x <= 0.0f) return nits2020;
+    float a = 0.75f * M;
+    if (M >= P || x <= a) return nits2020;
 
     // Musa C-infinity forward rolloff (MIT)
-    float a = 0.75f * M;
-    if (x <= a) return nits2020;
     float R = max(M - a, 1e-6f);
     float dd = max(0.0f, x - a);
     float c = 1.5f;
@@ -1097,6 +1215,10 @@ float3 ApplyMarginDimmer(float3 nits2020, float2 uv, float P) {
     float w = (u < 80.0f) ? exp2(-u) : 0.0f;
     float limited = a + R / max(c * u + w, 1e-9f);
     return nits2020 * lerp(1.0f, limited / max(x, 1e-9f), mask);
+}
+
+float3 MaskTint(float3 scRGB, float s, float W) {
+    return lerp(scRGB, float3(0.0f, 1.0f, 1.0f) * (W / 80.0f), 0.55f * s);
 }
 
 // Split SDR / HDR preview: divider at 100 nits, unfiltered recovered SDR at paper white on the left.
@@ -1152,8 +1274,9 @@ float4 PS_ITM_Present(float4 pos : SV_Position) : SV_Target {
     }
 
     float P_local = P;
+    float avail = 1.0f;
     if ((flags & FLAG_LOCAL_HIGHLIGHTS) != 0u) {
-        float avail = saturate(tHans.SampleLevel(sLinear, uv, 0.0f).r);
+        avail = saturate(tHans.SampleLevel(sLinear, uv, 0.0f).r);
         P_local = lerp(W, P, avail);
     }
 
@@ -1165,19 +1288,42 @@ float4 PS_ITM_Present(float4 pos : SV_Position) : SV_Target {
 
     float3 nits2020 = 0.0f;
     bool isNeutral = (filtSample.r == filtSample.g) && (filtSample.g == filtSample.b);
-    if (driver > 0.0f) {
-        float tone = ToneNits(driver, W, P_local);
+    float3 rel709 = 0.0f;   // colored pixels: Rec.709 relative to P_local
+    float tone = 0.0f;      // brightness in nits
+    bool fitted = false;    // nits2020 is already final
+    [branch]
+    if (curve == 2u) {
+        float g0 = (sourceEotf == 1u) ? 2.4f : 2.2f;
+        float3 linG = (abs(targetGamma - g0) > 1e-5f) ? SafePow3(saturate(lin), targetGamma / g0) : saturate(lin);
+        float peakMult = max(P / max(W, 1.0f), 1.0f);
         if (isNeutral) {
-            nits2020 = float3(tone, tone, tone);
+            float outY = lerp(linG.x, RenoFxCurve1(linG.x, peakMult, renofxStart, renofxRamp), avail);
+            tone = clamp(outY * W, 0.0f, P_local); // white: W * lerp(1, P / W, avail) is P_local
         } else {
-            float3 rel709 = lin * (tone / max(driver * P_local, 1e-30f));
-            nits2020 = MapGamutTarget(rel709, tone, W) * P_local;
+            float3 expanded709 = RenoFxExpand(linG, peakMult, avail);
+            tone = dot(expanded709, LUMA_YF) * W;
+            rel709 = expanded709 * (W / max(P_local, 1e-30f));
+            if (EffectiveSaturation(tone, W) == 1.0f) {
+                // No color change for this pixel. RenoFxExpand already fits the Color Range, so the clamp
+                // only removes rounding-sized overshoot.
+                float3 direct = saturate(BT709ToGamutTarget(rel709));
+                nits2020 = saturate(TargetTo2020(direct, gamutTarget)) * P_local;
+                fitted = true;
+            }
         }
+    } else if (driver > 0.0f) {
+        tone = ToneNits(driver, W, P_local);
+        rel709 = lin * (tone / max(driver * P_local, 1e-30f));
+    }
+    if (isNeutral) {
+        nits2020 = tone.xxx;
+    } else if (!fitted && tone > 0.0f) {
+        nits2020 = MapGamutTarget(rel709, tone, W) * P_local;
     }
 
-    if ((flags & FLAG_MARGIN_DIMMER) != 0u) {
-        nits2020 = ApplyMarginDimmer(nits2020, uv, P);
-    }
+    float custom = CustomMask(uv);
+    float combinedMask = max(EdgeMask(uv), custom);
+    nits2020 = ApplyMarginDimmer(nits2020, combinedMask, P);
 
     // Preserve signed scRGB values (including negative Rec.709 and > P/80).
     float3 nits709 = isNeutral ? nits2020.x.xxx : MulUnitSum(RGB2020_TO_709, nits2020);
@@ -1190,7 +1336,9 @@ float4 PS_ITM_Present(float4 pos : SV_Position) : SV_Target {
         outC = ApplyOutputDither(outC, ipos);
     }
 
-    if (debugMode == 2u || debugMode >= 4u) {
+    if (debugMode == VIEW_MASK) {
+        outC = MaskTint(outC, custom, W);
+    } else if (debugMode == 2u || debugMode == 4u || debugMode == 5u) {
         outC = AnalysisViewColor(outC, debugMode, W, P);
     }
     return float4(outC, 1.0f);
@@ -1349,7 +1497,9 @@ float4 PS_AnalysisComposite(float4 pos : SV_Position) : SV_Target {
         }
     } else if (viewMode == 3u) {
         col = (saturate(tImg.Load(int3(ipos, 0)).a) * (120.0f / 80.0f)).xxx;
-    } else if (viewMode == 2u || viewMode >= 4u) {
+    } else if (viewMode == VIEW_MASK) {
+        col = MaskTint(col, CustomMask(pos.xy * invSize), W); // already dimmed: only the tint is added
+    } else if (viewMode == 2u || viewMode == 4u || viewMode == 5u) {
         col = AnalysisViewColor(col, viewMode, W, P);
     }
 

@@ -15,11 +15,13 @@ const wchar_t* AnalysisHud::ViewLabel(DebugMode view) {
 
 std::wstring AnalysisHud::FormatText(const HudData& d) {
     wchar_t buf[640]{};
-    const wchar_t* curve = (d.curve == ToneCurve::Rational) ? L"Rational" : L"Smooth PQ";
+    const wchar_t* curve = (d.curve == ToneCurve::Rational) ? L"Classic"
+                         : (d.curve == ToneCurve::RenoFX) ? L"RenoFX ITM" : L"PQ Quartic";
+    const wchar_t* view = d.maskOverlay ? L"Mask Overlay" : ViewLabel(d.view);
     if (!d.hasMetrics) {
         std::swprintf(buf, std::size(buf),
                       L"WGC HDR ANALYSIS\n%ls \u00B7 Peak %.0f \u00B7 Paper %.0f nits\nWaiting for metrics...\n\n\n\nView: %ls",
-                      curve, d.peakNits, d.paperNits, ViewLabel(d.view));
+                      curve, d.peakNits, d.paperNits, view);
         return buf;
     }
     const LiliumMetrics& m = d.metrics;
@@ -38,7 +40,7 @@ std::wstring AnalysisHud::FormatText(const HudData& d) {
                   d.sessionMaxFall, std::max(0.0f, m.meanY), std::max(0.0f, m.minY),
                   pct(m.gtPaper), pct(m.gt1000),
                   pct(m.c709), pct(m.cP3), pct(m.c2020), pct(m.cOog),
-                  ViewLabel(d.view));
+                  view);
     return buf;
 }
 

@@ -27,6 +27,16 @@ public:
                                       size_t selWinIdx,
                                       const std::vector<std::wstring>& presets,
                                       bool hasUndo);
+    // A click on a mask control counts only if what it was about has not changed since the press.
+    struct MaskIntent {
+        uint64_t catalogSerial = 0;
+        MaskLeaf leaf{};
+        uint64_t contentId = 0;
+    };
+    static MaskIntent MaskIntentOf(const UiStatusSnapshot& st);
+    static bool MaskIntentHolds(UiControlId id, const MaskIntent& pressed, const UiStatusSnapshot& fresh);
+    // The command for a mask control, bound to the state in `st`. False: not a mask control.
+    static bool MaskCommandForClick(UiControlId id, const UiStatusSnapshot& st, HostCommand& out);
     // Slider values are decimal ticks for pointer and keyboard alike, rounded to float once at the end.
     static float SliderValueAt(const UiControlItem& it, float xDip, bool fine);
     static float StepSliderValue(float val, float dirSteps, float step, float minVal, float maxVal);
@@ -70,6 +80,7 @@ private:
         uint64_t panicEpoch = 0;
         bool shotDrawerOpen = false;
         bool attached = false;
+        MaskIntent mask{}; // catalog serial, selected file and its content at the press
     };
     void ReadFreshSnapshot(UiStatusSnapshot& outStatus,
                            std::vector<WindowListEntry>& outWins,
@@ -80,6 +91,8 @@ private:
     void HandleControlClick(UiControlId id, const PressedGesture* gesture);
     void ApplySliderAt(const UiControlItem& it, float xDip, bool fine);
     void StepFocusedSlider(int quarterSteps, bool toEdge, bool toMin);
+    bool ControlEnabledNow(UiControlId id) const;
+    bool CycleFocusedMask(int dir); // left / right on either mask arrow
     void SetFocusedControl(UiControlId id);
     void MoveFocus(int dir);
     bool PromptSaveAsPreset(std::wstring& outName, bool& outReplace);

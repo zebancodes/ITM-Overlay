@@ -120,6 +120,8 @@ private:
     void DropShotRequests(const wchar_t* reason);
     void DrainAnalysis(bool block) noexcept;
     void UpdateAnalysisHud(double nowMs);
+    void ReportMask(uint64_t contentId, bool uploadFailed) noexcept;
+    void SampleMaskProbe();
     bool CreatePresenter(const GeometryCommand& geom, bool wantTearing, HRESULT& outHr, std::wstring& outErr);
     void CountPresenterFailure();
 
@@ -136,6 +138,10 @@ private:
     uint32_t epoch_ = 1;
     uint64_t lastSettingsVersion_ = 0;
     Settings lastSettings_{};
+    MaskFrameState lastMask_{};       // read together with lastSettings_
+    uint64_t maskDeviceSerial_ = 0;   // one per pipeline Init: upload results are per device
+    uint64_t maskReportedId_ = 0;
+    bool maskReportedFailed_ = false;
     bool hasRawFrame_ = false;
     bool pendingFrameRender_ = false;
     bool pendingFrameFresh_ = false;
@@ -229,6 +235,8 @@ private:
     SessionPeaks peaks_{};
     std::vector<AnalysisSample> samples_;
     float effectiveHudPeak_ = 1207.0f;
+
+    AppSharedState::MaskProbeSample maskProbe_{}; // --selftest: the frame about to be presented
 };
 
 } // namespace wgc_itm

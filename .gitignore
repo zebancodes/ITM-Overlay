@@ -11,6 +11,7 @@ WGC_HDR_ITM.exe
 
 # Runtime outputs and user presets
 screenshots/
+masks/
 presets/*.json
 !presets/Default.json
 .tmp_*.json

@@ -100,12 +100,43 @@ The C-infinity flat-weighted rational shoulder formula in ApplyMarginDimmer
 (shaders.hlsl) is adapted from Musa's CInfinityRollOff formulation in RenoDX
 (MIT License): https://github.com/clshortfuse/renodx
 
-6. Gamut-Boundary Headroom Easing & Highlight Taper
----------------------------------------------------
+6. RenoFX: RenoFX ITM Curve, Gamut Headroom Easing & Highlight Taper
+--------------------------------------------------------------------
+The optional RenoFX ITM curve in shaders.hlsl is ported from RenoFX
+(MIT License): https://github.com/clshortfuse/renofx at commit 0d2c6668.
+Ported parts: the SPACE_ITM matrices (BT709_TO_ITM, ITM_TO_BT709),
+CInfinityTransition, CInfinityInverseTonemap, ApplyCInfinityInverseTonemapYf,
+GamutSmoothUnitLimit, ApplyGamutExpansionGuardBT709, and
+BlendHDRBoostGamutExpansion.
+
 The Display P3 target selection, Neutwo/hyperbolic gamut-headroom easing, and
 stop-tapered highlight saturation boost in MapGamutTarget (shaders.hlsl) are
 clean-room implementations informed by perceptual principles in Jon's RenoFX
 and Prism toolkits (MIT License): https://github.com/clshortfuse/renofx
+
+RenoFX is distributed under the following license:
+
+MIT License
+
+Copyright (c) 2026 Carlos Lopez
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
 
 7. CIE 170-2:2015 / Stockman-Sharpe Y_F Luminance
 -------------------------------------------------

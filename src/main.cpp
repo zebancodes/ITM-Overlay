@@ -17,6 +17,9 @@ int RunGuiApp() {
     int rc = 0;
     {
         auto shared = std::make_shared<AppSharedState>();
+        shared->enableMaskIo = true; // only here and in isolated tests
+        shared->maskAppFolderIo = true;
+        shared->presetAppFolderIo = true;
         OverlayHost host(shared);
         if (!host.Init(true)) {
             rc = 1;

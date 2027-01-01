@@ -1,4 +1,5 @@
 #include "ui_renderer.h"
+#include "ui_mask.h"
 
 namespace wgc_itm {
 
@@ -21,7 +22,11 @@ const wchar_t* EotfLabel(SourceEotf e) {
 }
 
 const wchar_t* CurveLabel(ToneCurve c) {
-    return (c == ToneCurve::Rational) ? L"Classic" : L"Smooth HDR";
+    switch (c) {
+    case ToneCurve::Rational: return L"Classic";
+    case ToneCurve::RenoFX:   return L"RenoFX ITM";
+    default:                  return L"PQ Quartic";
+    }
 }
 
 const wchar_t* GamutLabel(GamutTarget g) {
@@ -122,7 +127,28 @@ std::wstring EffectiveReasonLine(const UiStatusSnapshot& status) {
     if (!status.warningText.empty()) return status.warningText;
     if (status.state == OverlayState::ArmedHidden) return L"Paused — HDR overlay is hidden. Click Resume or press Ctrl+Alt+Shift+O.";
     if (status.state == OverlayState::Priming || status.state == OverlayState::PrimingAlpha0) return L"Starting HDR — validating first frames safely.";
+    // Below every safety, target, screenshot and preset message.
+    if (!status.settings.uiMaskFile.empty() && IsMaskError(status.maskStatus) && !status.maskRefreshing &&
+        status.shotStatus.empty() && status.presetError.empty()) {
+        return L"UI mask unavailable. Check UI & Edges.";
+    }
     return L"SDR sources only. Turn off in-game HDR, Auto HDR, and RTX HDR.";
+}
+
+// What Refresh can do about the current problem. Null when there is none.
+const wchar_t* MaskRefreshAdvice(MaskStatus s) {
+    switch (s) {
+    case MaskStatus::Missing:      return L"That PNG is not in the masks folder. Put it back or choose another, then click Refresh. HDR stays on without the mask.";
+    case MaskStatus::Folder:       return L"The masks folder next to the app cannot be opened. Check it, then click Refresh. HDR stays on without the mask.";
+    case MaskStatus::Unsafe:       return L"Links are not allowed. Copy the real PNG into a plain masks folder, then click Refresh. HDR stays on without the mask.";
+    case MaskStatus::TooLarge:     return L"Use a PNG up to 32 MB and 8192 pixels per side, and keep fewer than 4000 files in masks. Then click Refresh.";
+    case MaskStatus::NoMemory:     return L"Not enough memory for this PNG. Close other apps or use a smaller PNG, then click Refresh.";
+    case MaskStatus::WorkerFailed: return L"The mask reader could not start. Click Refresh to try again. HDR stays on without the mask.";
+    case MaskStatus::UploadFailed: return L"The graphics card could not load the mask. Click Refresh to try again. HDR stays on without the mask.";
+    case MaskStatus::InvalidPng:
+    case MaskStatus::ReadFailed:   return L"Fix or replace the PNG, then click Refresh. HDR stays on without the mask.";
+    default:                       return nullptr;
+    }
 }
 
 bool SameFloat(float a, float b) {
@@ -186,13 +212,13 @@ void UiRenderer::ControlHelpText(UiControlId id, bool enabled, const wchar_t*& o
     case UiControlId::BtnTabBasic:
         return set(L"Basic Controls", L"Everyday settings: display starter, brightness, dimming, sharpening, and quick compare.");
     case UiControlId::BtnTabAdvanced:
-        return set(L"Advanced Controls", L"Detailed tone, color, filter, and edge settings, plus meters, screenshots, and diagnostics.");
+        return set(L"Advanced Controls", L"Detailed tone, color, filter, UI mask, and edge settings, plus meters, screenshots, and diagnostics.");
     case UiControlId::BtnSubToneColor:
         return set(L"Tone & Color", L"Gamma, highlight curve, scene dimming, color range, and highlight shaping.");
     case UiControlId::BtnSubFilters:
         return set(L"Filters", L"Sharpening and gradient smoothing.");
     case UiControlId::BtnSubEdgeDimming:
-        return set(L"Edge Dimming", L"Brightness limit, softness, and size of the dimmed screen edges.");
+        return set(L"UI & Edges", L"Limit bright UI with a PNG, screen edges, or both.");
     case UiControlId::BtnSubAnalysis:
         return set(L"Analysis", L"Diagnostic views, split position, live HDR meters, and session max reset.");
     case UiControlId::BtnSubDelivery:
@@ -200,22 +226,22 @@ void UiRenderer::ControlHelpText(UiControlId id, bool enabled, const wchar_t*& o
     case UiControlId::BtnSubDiagnostics:
         return set(L"Diagnostics", L"HDR bypass switch, capture path check, shortcut retry, and live status details.");
     case UiControlId::BtnStarterMiniLed:
-        return set(L"Mini-LED Starter", L"Dims mostly-white scenes and screen edges to reduce halos. Also resets the curve, Color Range, Vibrance, and filter switches; keeps Peak and Normal White.");
+        return set(L"Mini-LED Starter", L"Dims bright scenes and edges. Resets color and filters. Keeps Peak, Normal White and your UI mask.");
     case UiControlId::BtnStarterOled:
-        return set(L"OLED Starter", L"Turns scene and edge dimming off, since OLED pixels dim on their own. Also resets the curve, Color Range, Vibrance, and filter switches; keeps Peak and Normal White.");
+        return set(L"OLED Starter", L"Turns scene and edge dimming off. Resets color and filters. Keeps Peak, Normal White and your UI mask.");
     case UiControlId::BtnStarterReference:
-        return set(L"Reference Starter", L"No extra color or highlight shaping. Also resets the curve, Color Range, Vibrance, and filter switches; keeps Peak and Normal White.");
+        return set(L"Reference Starter", L"Removes extra color and highlight shaping. Resets filters. Keeps Peak, Normal White and your UI mask.");
     case UiControlId::BtnUndoStarter:
         return enabled
             ? set(L"Undo Last Change", L"Go back to the settings and preset from before your last Starter, Defaults, Load, or Peak Match.")
             : set(L"Undo (Nothing to Undo)", L"Available after a Starter, Defaults, Load, or Peak Match. Saving clears it.");
     case UiControlId::BtnMatchEdgeWhite:
         return enabled
-            ? set(L"Match Normal White", L"Copy Normal White into Edge Limit once.")
-            : set(L"Match Normal White (Disabled)", L"Turn on Dim Screen Edges to adjust Edge Limit.");
+            ? set(L"Match Normal White", L"Copy Normal White into Limit once.")
+            : set(L"Match Normal White (Disabled)", L"Turn on Dim Screen Edges or load a PNG in UI & Edges.");
     case UiControlId::BtnMatchDisplayPeak:
         return enabled
-            ? set(L"Match Display Peak", L"Copy the peak your display reports to Windows, once. A lower peak also lowers Edge Limit if needed. Check by eye: reports can be generic.")
+            ? set(L"Match Display Peak", L"Copy the peak your display reports to Windows, once. A lower peak also lowers Limit if needed. Check by eye: reports can be generic.")
             : set(L"Match Display Peak (Unavailable)", L"Select a window marked [HDR display] first.");
     case UiControlId::BtnCompareSplit:
         return set(L"Compare SDR / HDR", L"Show SDR on the left and HDR on the right. Shortcut: Ctrl+Alt+Shift+B.");
@@ -234,9 +260,11 @@ void UiRenderer::ControlHelpText(UiControlId id, bool enabled, const wchar_t*& o
     case UiControlId::SldSaturation:
         return set(L"Color Vibrance", L"Overall color strength. 1.00 leaves colors as the game made them; higher is richer, 0 is black and white.");
     case UiControlId::SldEmissiveLift:
-        return set(L"Colored Light Pop", L"Makes strongly colored lights such as fire, neon, and spells brighter. 0 is off. Pale skies and bright skin may lift slightly.");
+        return enabled
+            ? set(L"Colored Light Pop", L"Makes strongly colored lights such as fire, neon, and spells brighter. 0 is off. Pale skies and bright skin may lift slightly.")
+            : set(L"Colored Light Pop (Disabled)", L"RenoFX ITM already brightens colored lights by itself. Set HDR Highlight Curve to PQ Quartic or Classic to use this.");
     case UiControlId::CmbGamutTarget:
-        return set(L"Color Range", L"Limits added color. Display P3 suits most HDR screens; Standard stays within sRGB; Wide is for QD-OLED-class. Most visible with Vibrance above 1.00 or Highlight Color Boost above 0.");
+        return set(L"Color Range", L"Limits added color. Display P3 suits most HDR screens; Standard stays within sRGB; Wide is for QD-OLED-class. Most visible with RenoFX ITM, more Vibrance, or Highlight Color Boost.");
     case UiControlId::SldHighlightSat:
         return set(L"Highlight Color Boost", L"Adds color to highlights brighter than Normal White. 0 is off. Try 0.10 if bright effects look pale.");
     case UiControlId::SldSpecularBlowout:
@@ -256,15 +284,27 @@ void UiRenderer::ControlHelpText(UiControlId id, bool enabled, const wchar_t*& o
     case UiControlId::SldTargetGamma:
         return set(L"Target Gamma", L"Overall contrast. Leave at 2.20 for most PC games. Higher darkens shadows and midtones; lower lightens them.");
     case UiControlId::CmbToneCurve:
-        return set(L"HDR Highlight Curve", L"Smooth HDR keeps darker tones as the game made them and lifts highlights. Classic also brightens upper midtones. Leave on Smooth HDR.");
+        return set(L"HDR Highlight Curve", L"PQ Quartic (recommended) keeps darker tones and lifts highlights. Classic also brightens upper midtones. RenoFX ITM is punchier: it starts sooner and boosts colored lights.");
     case UiControlId::SldExpansionStart:
         return enabled
             ? set(L"Boost Start", L"Signal level where the HDR boost begins. 0.70 keeps most midtones unchanged; lower brightens more of the picture.")
-            : set(L"Boost Start (Disabled)", L"Set HDR Highlight Curve to Smooth HDR to use this.");
+            : set(L"Boost Start (Disabled)", L"Set HDR Highlight Curve to PQ Quartic to use this.");
     case UiControlId::SldRationalShape:
         return enabled
             ? set(L"Classic Shape", L"Shape of the Classic curve. Lower brightens upper midtones more. Leave at 2.0 unless the picture looks too bright or flat.")
             : set(L"Classic Shape (Disabled)", L"Set HDR Highlight Curve to Classic to use this.");
+    case UiControlId::SldRenofxStart:
+        return enabled
+            ? set(L"RenoFX Start", L"Where the RenoFX ITM boost begins. 0.15 lifts midtones and highlights; raise it to keep more of the picture as the game made it.")
+            : set(L"RenoFX Start (Disabled)", L"Set HDR Highlight Curve to RenoFX ITM to use this.");
+    case UiControlId::SldRenofxRamp:
+        return enabled
+            ? set(L"RenoFX Ramp", L"How soon highlights get bright. Higher lifts them earlier; lower saves the boost for the brightest areas. Leave at 1.00.")
+            : set(L"RenoFX Ramp (Disabled)", L"Set HDR Highlight Curve to RenoFX ITM to use this.");
+    case UiControlId::SldRenofxGamutExp:
+        return enabled
+            ? set(L"RenoFX Color Boost", L"Extra color RenoFX ITM adds to brightened areas, within Color Range. Brightness stays the same. 0% keeps the game's own color balance.")
+            : set(L"RenoFX Color Boost (Disabled)", L"Set HDR Highlight Curve to RenoFX ITM to use this.");
     case UiControlId::ChkRcas:
         return set(L"Smart Sharpening", L"Sharpens fine detail but skips flat skies and very bright edges. Turn OFF if the game already looks oversharpened.");
     case UiControlId::SldRcasAmount:
@@ -302,11 +342,11 @@ void UiRenderer::ControlHelpText(UiControlId id, bool enabled, const wchar_t*& o
             ? set(L"Animate Pattern", L"Changes the smoothing and dither pattern every frame. Leave OFF; try ON only if you notice a fixed pattern.")
             : set(L"Animate Pattern (Disabled)", L"Turn on Smooth Gradients or Output Dither (10-bit) to use this.");
     case UiControlId::ChkMarginDimmer:
-        return set(L"Dim Screen Edges", L"Softly limits bright menus and HUD text near the screen edges. Useful for Mini-LED halos and OLED care.");
+        return set(L"Dim Screen Edges", L"Limit bright borders. A custom mask works with this switch off.");
     case UiControlId::SldMarginWhite:
         return enabled
-            ? set(L"Edge Limit (nits)", L"Brightness limit inside the dimmed edges. Match copies your Normal White.")
-            : set(L"Edge Limit (Disabled)", L"Turn on Dim Screen Edges to adjust this.");
+            ? set(L"Limit (nits)", L"Shared brightness limit for the PNG and screen edges. Dark areas stay unchanged.")
+            : set(L"Limit (Disabled)", L"Turn on Dim Screen Edges or load a PNG in UI & Edges.");
     case UiControlId::SldMarginFeather:
         return enabled
             ? set(L"Edge Softness", L"How gradually edge dimming fades out toward the center, as a share of the screen. The fade stays inside each margin.")
@@ -358,7 +398,7 @@ void UiRenderer::ControlHelpText(UiControlId id, bool enabled, const wchar_t*& o
     case UiControlId::CmbShotSize:
         return set(L"Shot Size", L"Compact stays under 10 MB for easy sharing and may shrink the image. Lossless keeps full resolution.");
     case UiControlId::ChkShotHud:
-        return set(L"Include Preview & Meters", L"OFF leaves meters and diagnostic views out of the saved picture, even while they are showing.");
+        return set(L"Include Preview & Meters", L"Off saves HDR dimming without the cyan overlay, diagnostic views or meters.");
     case UiControlId::BtnPresetPrev:
     case UiControlId::BtnPresetNext:
         return set(L"Browse Presets", L"Step through saved presets, then click Load. An asterisk (*) marks unsaved edits on the active preset.");
@@ -369,7 +409,21 @@ void UiRenderer::ControlHelpText(UiControlId id, bool enabled, const wchar_t*& o
     case UiControlId::BtnPresetSaveAs:
         return set(L"Save Preset As", L"Save the current settings under a name you choose. Asks before replacing an existing preset.");
     case UiControlId::BtnRestoreDefaults:
-        return set(L"Restore Defaults", L"Reset every setting to factory values. Your saved presets are not changed. Undo brings your settings back.");
+        return set(L"Restore Defaults", L"Reset all settings and clear the UI mask. Saved presets and PNGs stay on disk. Undo restores your settings.");
+    case UiControlId::BtnMaskPrev:
+        return set(L"Previous Mask", L"Choose a PNG to apply it now. None turns it off.");
+    case UiControlId::BtnMaskNext:
+        return set(L"Next Mask", L"Choose a PNG to apply it now. None turns it off.");
+    case UiControlId::BtnMaskRefresh:
+        return set(L"Refresh Masks", L"Read the masks folder next to the app again and reload the selected PNG.");
+    case UiControlId::ChkInvertMask:
+        return enabled
+            ? set(L"Invert Mask", L"Swap black and white. Use this when black marks the UI.")
+            : set(L"Invert Mask (Disabled)", L"Choose a PNG first.");
+    case UiControlId::ChkMaskOverlay:
+        return enabled
+            ? set(L"Mask Overlay", L"Cyan shows where the PNG applies. Turn it off to return to your previous view.")
+            : set(L"Mask Overlay (Disabled)", L"Load a valid PNG to check alignment.");
     default:
         return set(L"Control Studio", L"Pick an SDR game on an [HDR display] and click Start HDR, or click Focus in 5s and switch to it. Ctrl+Alt+Shift plus: O pause, B split, S screenshot, A meters.");
     }
@@ -399,6 +453,18 @@ void UiRenderer::ResolveHelp(UiControlId id, bool enabled, const UiStatusSnapsho
             break;
         case PeakReportKind::Usable:
             break;
+        }
+    } else if (id == UiControlId::BtnMaskPrev || id == UiControlId::BtnMaskNext) {
+        // The full name is here because the row itself may shorten it.
+        if (!status.settings.uiMaskFile.empty()) {
+            outBody = MaskLeafText(status.settings.uiMaskFile) + L"\nWhite dims. Choose None to turn off.";
+        } else if (!status.maskCatalog || status.maskCatalog->leaves.empty()) {
+            outBody = L"Put PNGs in the masks folder next to the app, then click Refresh.";
+        }
+    } else if (id == UiControlId::BtnMaskRefresh && !status.maskRefreshing) {
+        if (const wchar_t* advice = MaskRefreshAdvice(status.maskStatus)) {
+            outTitle = L"Refresh Masks (Mask Unavailable)";
+            outBody = advice;
         }
     }
 }
@@ -432,6 +498,12 @@ bool UiRenderer::SettingControlEnabled(UiControlId id, const Settings& s) {
         return s.toneCurve == ToneCurve::SmoothPQ;
     case UiControlId::SldRationalShape:
         return s.toneCurve == ToneCurve::Rational;
+    case UiControlId::SldRenofxStart:
+    case UiControlId::SldRenofxRamp:
+    case UiControlId::SldRenofxGamutExp:
+        return s.toneCurve == ToneCurve::RenoFX;
+    case UiControlId::SldEmissiveLift: // RenoFX ITM lifts colored lights by itself
+        return s.toneCurve != ToneCurve::RenoFX;
     case UiControlId::SldLocalHighlightFloor:
         return s.localHighlights;
     case UiControlId::SldSplit:
@@ -440,14 +512,58 @@ bool UiRenderer::SettingControlEnabled(UiControlId id, const Settings& s) {
     case UiControlId::ChkHudWave:
     case UiControlId::ChkHudCie:
         return s.analysisOverlay;
+    case UiControlId::ChkInvertMask:
+        return !s.uiMaskFile.empty();
     default:
         return true;
     }
 }
 
+bool UiRenderer::SettingControlEnabled(UiControlId id, const UiStatusSnapshot& status) {
+    const Settings& s = status.settings;
+    switch (id) {
+    case UiControlId::BtnMatchEdgeWhite: // one limit for the borders and the PNG
+    case UiControlId::SldMarginWhite:
+        return s.marginDimmer || status.maskUsable;
+    case UiControlId::BtnMaskPrev:
+    case UiControlId::BtnMaskNext:
+        return !s.uiMaskFile.empty() || (status.maskCatalog && !status.maskCatalog->leaves.empty());
+    case UiControlId::ChkMaskOverlay:
+        return status.maskUsable || status.maskOverlay; // an active overlay can always be turned off
+    case UiControlId::SldSplit:
+        return SettingControlEnabled(id, s) && !status.maskOverlay;
+    default:
+        return SettingControlEnabled(id, s);
+    }
+}
+
+const wchar_t* UiRenderer::MaskStatusNote(const UiStatusSnapshot& status) {
+    if (status.maskRefreshing) return L"Refreshing\u2026";
+    switch (status.maskStatus) {
+    case MaskStatus::Loading:      return L"Loading\u2026";
+    case MaskStatus::Missing:      return L"Missing";
+    case MaskStatus::Folder:       return L"Folder unavailable";
+    case MaskStatus::Unsafe:       return L"Link refused";
+    case MaskStatus::TooLarge:     return L"Too large";
+    case MaskStatus::InvalidPng:   return L"Invalid PNG";
+    case MaskStatus::ReadFailed:   return L"Read failed";
+    case MaskStatus::NoMemory:     return L"Low memory";
+    case MaskStatus::WorkerFailed: return L"Worker unavailable";
+    case MaskStatus::UploadFailed: return L"Upload failed";
+    case MaskStatus::None:
+    case MaskStatus::Ready:        break;
+    }
+    if (status.maskCatalog && status.maskCatalog->truncated) return L"First 256 shown";
+    if (status.maskStatus == MaskStatus::Ready) return L"Ready";
+    return (status.maskCatalog && !status.maskCatalog->leaves.empty()) ? L"Off" : L"Add PNGs to masks";
+}
+
 bool UiRenderer::ColorRangeHasNoEffect(const Settings& s) {
     // With no added color, SDR colors stay inside sRGB and every range maps them alike. A Target Gamma
     // below the source exponent can lift bright colors past sRGB, so no claim is made there.
+    // RenoFX ITM fits its boost to the chosen range, so there the range sets how bright pure colors get,
+    // even with no color boost at all.
+    if (s.toneCurve == ToneCurve::RenoFX) return false;
     const float sourceGamma = (s.sourceEotf == SourceEotf::Gamma24) ? 2.4f : 2.2f;
     return s.saturation <= 1.0f && s.highlightSat <= 0.0f && s.targetGamma >= sourceGamma - 1e-4f;
 }
@@ -953,7 +1069,7 @@ void UiRenderer::BuildLayout(float widthDip, float heightDip, float scrollY,
             y += 20.0f;
         };
         auto pushToggle = [&](float x, float& y, float w, UiControlId id, const wchar_t* label, bool val) {
-            const bool en = SettingControlEnabled(id, s);
+            const bool en = SettingControlEnabled(id, status);
             items_.push_back({ id, UiControlKind::Toggle, D2D1::RectF(x, y - scrollY, x + w, y + rowH - scrollY), label, val ? L"ON" : L"OFF", 0, 1, val ? 1.0f : 0.0f, 1, en, val, false, false, false, 0.72f });
             y += rowStep;
         };
@@ -962,7 +1078,7 @@ void UiRenderer::BuildLayout(float widthDip, float heightDip, float scrollY,
             y += rowStep;
         };
         auto pushSlider = [&](float x, float& y, float w, UiControlId id, const wchar_t* label, float lo, float hi, float cur, float step, const std::wstring& vtxt, float splitFrac = 0.40f) {
-            const bool en = SettingControlEnabled(id, s);
+            const bool en = SettingControlEnabled(id, status);
             items_.push_back({ id, UiControlKind::Slider, D2D1::RectF(x, y - scrollY, x + w, y + rowH - scrollY), label, vtxt, lo, hi, cur, step, en, false, false, false, false, splitFrac });
             y += rowStep;
         };
@@ -986,9 +1102,9 @@ void UiRenderer::BuildLayout(float widthDip, float heightDip, float scrollY,
             pushToggle(x, y, w, UiControlId::ChkMarginDimmer, L"Dim Screen Edges", s.marginDimmer);
         };
         auto rowEdgeLimit = [&](float x, float& y, float w) {
-            pushMatchSlider(x, y, w, UiControlId::SldMarginWhite, L"Edge Limit (nits)", 80.0f,
+            pushMatchSlider(x, y, w, UiControlId::SldMarginWhite, L"Limit (nits)", 80.0f,
                             std::max(s.displayPeakNits, s.paperWhiteNits), s.marginWhiteNits, 0.38f,
-                            UiControlId::BtnMatchEdgeWhite, SettingControlEnabled(UiControlId::BtnMatchEdgeWhite, s));
+                            UiControlId::BtnMatchEdgeWhite, SettingControlEnabled(UiControlId::BtnMatchEdgeWhite, status));
         };
         auto rowDimScenes = [&](float x, float& y, float w) {
             pushToggle(x, y, w, UiControlId::CmbAdaptation, L"Dim Bright Scenes", s.adaptation == AdaptationMode::SmoothAsymmetric);
@@ -1085,9 +1201,9 @@ void UiRenderer::BuildLayout(float widthDip, float heightDip, float scrollY,
             y += rowStep;
 
             starterDescText_ =
-                (activeStarter == 0) ? L"Mini-LED: dims bright scenes and screen edges to reduce halos. Keeps Peak & Normal White." :
-                (activeStarter == 1) ? L"OLED: scene and edge dimming off. Keeps Peak & Normal White." :
-                (activeStarter == 2) ? L"Reference: no extra color or highlight shaping. Keeps Peak & Normal White." :
+                (activeStarter == 0) ? L"Mini-LED dims bright scenes and edges. Keeps Peak, Normal White and UI mask." :
+                (activeStarter == 1) ? L"OLED turns scene and edge dimming off. Keeps Peak, Normal White and UI mask." :
+                (activeStarter == 2) ? L"Reference removes extra color and highlight shaping. Keeps Peak, Normal White and UI mask." :
                                        L"No starter selected. Pick one matching your display.";
             starterDescRect_ = D2D1::RectF(bodyX, y - scrollY, bodyX + fullW, y + 18.0f - scrollY);
             y += 26.0f;
@@ -1113,14 +1229,15 @@ void UiRenderer::BuildLayout(float widthDip, float heightDip, float scrollY,
             rowSharpening(xR, yR, colW);
             rowSharpenStrength(xR, yR, colW);
             rowSmoothGradients(xR, yR, colW);
-            pushToggle(xR, yR, colW, UiControlId::BtnCompareSplit, L"Compare SDR / HDR", s.preview == DebugMode::Split);
+            pushToggle(xR, yR, colW, UiControlId::BtnCompareSplit, L"Compare SDR / HDR",
+                       s.preview == DebugMode::Split && !status.maskOverlay);
 
             y = std::max(yL, yR) + 6.0f;
             outContentEnd = y + 6.0f;
         } else {
             // Advanced Tab: 6 clean sub-tabs (1 row >= 760, 2x3 compact grid < 760)
             static constexpr const wchar_t* kSubLabels[kAdvancedSubTabCount] = {
-                L"Tone & Color", L"Filters", L"Edge Dimming", L"Analysis", L"Output & Shots", L"Diagnostics"
+                L"Tone & Color", L"Filters", L"UI & Edges", L"Analysis", L"Output & Shots", L"Diagnostics"
             };
             static constexpr UiControlId kSubIds[kAdvancedSubTabCount] = {
                 UiControlId::BtnSubToneColor, UiControlId::BtnSubFilters, UiControlId::BtnSubEdgeDimming,
@@ -1166,6 +1283,8 @@ void UiRenderer::BuildLayout(float widthDip, float heightDip, float scrollY,
                 pushCombo(xL, yL, colW, UiControlId::CmbToneCurve, L"HDR Highlight Curve", CurveLabel(s.toneCurve), 0.50f);
                 pushSlider(xL, yL, colW, UiControlId::SldExpansionStart, L"Boost Start", 0.20f, 0.90f, s.expansionStart, 0.01f, FmtFloat(s.expansionStart, 2));
                 pushSlider(xL, yL, colW, UiControlId::SldRationalShape, L"Classic Shape", 1.3f, 4.0f, s.rationalShape, 0.1f, FmtFloat(s.rationalShape, 1));
+                pushSlider(xL, yL, colW, UiControlId::SldRenofxStart, L"RenoFX Start", 0.05f, 0.60f, s.renofxStart, 0.01f, FmtFloat(s.renofxStart, 2));
+                pushSlider(xL, yL, colW, UiControlId::SldRenofxRamp, L"RenoFX Ramp", 0.25f, 4.0f, s.renofxRamp, 0.05f, FmtFloat(s.renofxRamp, 2));
                 rowDimScenes(xL, yL, colW);
                 rowMinPeak(xL, yL, colW);
                 pushSlider(xL, yL, colW, UiControlId::SldReleaseSec, L"Dimming Recovery (s)", 0.05f, 5.0f, s.releaseSeconds, 0.05f, FmtFloat(s.releaseSeconds, 2));
@@ -1175,6 +1294,7 @@ void UiRenderer::BuildLayout(float widthDip, float heightDip, float scrollY,
                             ColorRangeHasNoEffect(s) ? L"Color Range: No effect at current settings" : nullptr);
                 pushCombo(xR, yR, colW, UiControlId::CmbGamutTarget, L"Color Range", GamutLabel(s.gamutTarget), 0.44f);
                 pushSlider(xR, yR, colW, UiControlId::SldEmissiveLift, L"Colored Light Pop", 0.0f, 0.35f, s.emissiveLift, 0.01f, FmtFloat(s.emissiveLift, 2));
+                pushSlider(xR, yR, colW, UiControlId::SldRenofxGamutExp, L"RenoFX Color Boost", 0.0f, 1.0f, s.renofxGamutExp, 0.05f, FmtPercent(s.renofxGamutExp));
                 pushSlider(xR, yR, colW, UiControlId::SldHighlightSat, L"Highlight Color Boost", 0.0f, 0.40f, s.highlightSat, 0.01f, FmtFloat(s.highlightSat, 2));
                 pushSlider(xR, yR, colW, UiControlId::SldSpecularBlowout, L"Highlight Softening", 0.0f, 1.0f, s.specularBlowout, 0.01f, FmtFloat(s.specularBlowout, 2));
                 pushToggle(xR, yR, colW, UiControlId::ChkLocalHighlights, L"Smart Local Highlights", s.localHighlights);
@@ -1201,12 +1321,32 @@ void UiRenderer::BuildLayout(float widthDip, float heightDip, float scrollY,
                 break;
 
             case AdvancedSubTab::EdgeDimming:
-                pushSection(xL, yL, colW, L"EDGE DIMMING");
+                pushSection(xL, yL, colW, L"CUSTOM UI MASK", MaskStatusNote(status));
+                {
+                    // [<] [file or None] [>] [Refresh]
+                    const float mTop = yL - scrollY;
+                    const float mGap = 4.0f, mArrowW = 28.0f, mRefreshW = 72.0f;
+                    const float nameL = xL + mArrowW + mGap;
+                    const float nameR = nameL + colW - 140.0f;
+                    const bool canCycle = SettingControlEnabled(UiControlId::BtnMaskPrev, status);
+                    items_.push_back({ UiControlId::BtnMaskPrev, UiControlKind::Button, D2D1::RectF(xL, mTop, xL + mArrowW, mTop + rowH),
+                                       L"<", L"", 0, 1, 0, 1, canCycle, false, false, false, false });
+                    items_.push_back({ UiControlId::None, UiControlKind::Button, D2D1::RectF(nameL, mTop, nameR, mTop + rowH),
+                                       s.uiMaskFile.empty() ? std::wstring(L"None") : MaskLeafText(s.uiMaskFile), L"", 0, 1, 0, 1,
+                                       false, false, false, false, false, 0.6f, true });
+                    items_.push_back({ UiControlId::BtnMaskNext, UiControlKind::Button, D2D1::RectF(nameR + mGap, mTop, nameR + mGap + mArrowW, mTop + rowH),
+                                       L">", L"", 0, 1, 0, 1, canCycle, false, false, false, false });
+                    items_.push_back({ UiControlId::BtnMaskRefresh, UiControlKind::Button, D2D1::RectF(xL + colW - mRefreshW, mTop, xL + colW, mTop + rowH),
+                                       L"Refresh", L"", 0, 1, 0, 1, true, false, false, false, false });
+                    yL += rowStep;
+                }
+                pushToggle(xL, yL, colW, UiControlId::ChkInvertMask, L"Invert Mask", s.invertMask);
+                pushToggle(xL, yL, colW, UiControlId::ChkMaskOverlay, L"Mask Overlay", status.maskOverlay);
                 rowDimEdges(xL, yL, colW);
                 rowEdgeLimit(xL, yL, colW);
-                pushSlider(xL, yL, colW, UiControlId::SldMarginFeather, L"Edge Softness", 0.005f, 0.20f, s.marginFeather, 0.005f, FmtPercent(s.marginFeather, 1));
                 if (!twoCol) yR = yL + 8.0f;
                 pushSection(xR, yR, colW, L"EDGE SIZES");
+                pushSlider(xR, yR, colW, UiControlId::SldMarginFeather, L"Edge Softness", 0.005f, 0.20f, s.marginFeather, 0.005f, FmtPercent(s.marginFeather, 1));
                 pushSlider(xR, yR, colW, UiControlId::SldMarginTop, L"Top Margin", 0.0f, 0.5f, s.top, 0.01f, FmtPercent(s.top));
                 pushSlider(xR, yR, colW, UiControlId::SldMarginBottom, L"Bottom Margin", 0.0f, 0.5f, s.bottom, 0.01f, FmtPercent(s.bottom));
                 pushSlider(xR, yR, colW, UiControlId::SldMarginLeft, L"Left Margin", 0.0f, 0.5f, s.left, 0.01f, FmtPercent(s.left));
@@ -1216,9 +1356,12 @@ void UiRenderer::BuildLayout(float widthDip, float heightDip, float scrollY,
 
             case AdvancedSubTab::Analysis:
                 pushSection(xL, yL, colW, L"DIAGNOSTIC VIEW");
-                pushCombo(xL, yL, colW, UiControlId::CmbPreview, L"Diagnostic View", PreviewLabel(s.preview), 0.44f);
+                pushCombo(xL, yL, colW, UiControlId::CmbPreview, L"Diagnostic View",
+                          status.maskOverlay ? L"Mask Overlay" : PreviewLabel(s.preview), 0.44f);
                 pushSlider(xL, yL, colW, UiControlId::SldSplit, L"Split Position", 0.0f, 1.0f, s.split, 0.01f, FmtPercent(s.split));
-                switch (s.preview) {
+                if (status.maskOverlay) {
+                    legendText_ = L"Cyan marks the selected PNG. Change view to leave Mask Overlay.";
+                } else switch (s.preview) {
                 case DebugMode::Heatmap: legendText_ = L"Heatmap (nits): <1 dark | 1-10 blue | 10-100 cyan | 100-Normal White green | Normal White-400 yellow | 400-1000 orange | >1000 red | peak magenta"; break;
                 case DebugMode::Gate:    legendText_ = L"Smoothing Map: black = detail protected | white = smoothing allowed"; break;
                 case DebugMode::Split:   legendText_ = L"Split: left = SDR at Normal White | right = HDR output"; break;
@@ -1755,6 +1898,9 @@ bool UiRenderer::VerifyItemOrder(std::wstring& outDetail) const {
         { UiControlId::ChkRcas, UiControlId::SldRcasAmount }, { UiControlId::ChkRcas, UiControlId::ChkDenoise },
         { UiControlId::ChkDeband, UiControlId::SldThreshold }, { UiControlId::ChkMultiScale, UiControlId::SldFineRadius },
         { UiControlId::CmbAdaptation, UiControlId::SldAplFloor }, { UiControlId::CmbAdaptation, UiControlId::SldReleaseSec },
+        { UiControlId::CmbToneCurve, UiControlId::SldExpansionStart }, { UiControlId::CmbToneCurve, UiControlId::SldRationalShape },
+        { UiControlId::CmbToneCurve, UiControlId::SldRenofxStart }, { UiControlId::CmbToneCurve, UiControlId::SldRenofxRamp },
+        { UiControlId::CmbToneCurve, UiControlId::SldRenofxGamutExp }, { UiControlId::CmbToneCurve, UiControlId::SldEmissiveLift },
         { UiControlId::ChkLocalHighlights, UiControlId::SldLocalHighlightFloor }, { UiControlId::ChkAnalysis, UiControlId::ChkHudMetrics },
     };
     for (const auto& [master, dependent] : kMasterFirst) {
@@ -1763,6 +1909,138 @@ bool UiRenderer::VerifyItemOrder(std::wstring& outDetail) const {
             outDetail = L"A dependent control comes before the switch that enables it";
             return false;
         }
+    }
+    // The page with the mask selector: mask, then what it shares with the borders, then the borders.
+    static constexpr UiControlId kMaskPage[] = {
+        UiControlId::BtnMaskPrev, UiControlId::BtnMaskNext, UiControlId::BtnMaskRefresh, UiControlId::ChkInvertMask,
+        UiControlId::ChkMaskOverlay, UiControlId::ChkMarginDimmer, UiControlId::SldMarginWhite, UiControlId::BtnMatchEdgeWhite,
+        UiControlId::SldMarginFeather, UiControlId::SldMarginTop, UiControlId::SldMarginBottom, UiControlId::SldMarginLeft,
+        UiControlId::SldMarginRight
+    };
+    const auto at = std::find(ids.begin(), ids.end(), UiControlId::BtnMaskPrev);
+    if (at != ids.end() && (static_cast<size_t>(ids.end() - at) != std::size(kMaskPage) ||
+                            !std::equal(std::begin(kMaskPage), std::end(kMaskPage), at))) {
+        outDetail = L"UI & Edges controls are out of order";
+        return false;
+    }
+    // Tone & Color: each curve's own sliders follow the curve selector, and each color boost its neighbor.
+    static constexpr UiControlId kTonePage[] = {
+        UiControlId::CmbSourceEotf, UiControlId::SldTargetGamma, UiControlId::CmbToneCurve, UiControlId::SldExpansionStart,
+        UiControlId::SldRationalShape, UiControlId::SldRenofxStart, UiControlId::SldRenofxRamp, UiControlId::CmbAdaptation,
+        UiControlId::SldAplFloor, UiControlId::SldReleaseSec, UiControlId::CmbGamutTarget, UiControlId::SldEmissiveLift,
+        UiControlId::SldRenofxGamutExp, UiControlId::SldHighlightSat, UiControlId::SldSpecularBlowout,
+        UiControlId::ChkLocalHighlights, UiControlId::SldLocalHighlightFloor
+    };
+    const auto tone = std::find(ids.begin(), ids.end(), UiControlId::CmbSourceEotf);
+    if (tone != ids.end() && (static_cast<size_t>(ids.end() - tone) != std::size(kTonePage) ||
+                              !std::equal(std::begin(kTonePage), std::end(kTonePage), tone))) {
+        outDetail = L"Tone & Color controls are out of order";
+        return false;
+    }
+    return true;
+}
+
+// Every mask state on the pages that show one, at this size: strict fit, order, reveal and help.
+bool UiRenderer::VerifyMaskLayouts(const std::vector<WindowListEntry>& windows, const std::vector<std::wstring>& presets,
+                                   float widthDip, float heightDip, int& checkedCases, std::wstring& outDetail) {
+    MaskLeaf shortLeaf{}, longLeaf{};
+    if (!TryMaskLeaf(L"mask a.png", shortLeaf) || !TryMaskLeaf(std::wstring(48, L'W') + L".png", longLeaf)) {
+        outDetail = L"Mask file name fixture rejected";
+        return false;
+    }
+    auto list = std::make_shared<MaskCatalog>();
+    list->serial = 1;
+    list->leaves = { shortLeaf, longLeaf };
+    auto cut = std::make_shared<MaskCatalog>(*list);
+    cut->truncated = true;
+
+    struct MaskCase {
+        MaskStatus status;
+        bool selected, longName, refreshing, usable, invert, overlay, split;
+        std::shared_ptr<const MaskCatalog> catalog;
+        bool notices;
+    };
+    std::vector<MaskCase> cases = {
+        { MaskStatus::None, false, false, false, false, false, false, false, list, false },
+        { MaskStatus::None, false, false, false, false, false, false, false, std::make_shared<MaskCatalog>(), false },
+        { MaskStatus::None, false, false, true, false, false, false, false, list, true },
+        { MaskStatus::Loading, true, true, false, false, false, false, false, list, false },
+        { MaskStatus::Ready, true, false, false, true, false, false, false, list, false },
+        { MaskStatus::Ready, true, true, false, true, false, false, false, cut, true },
+        { MaskStatus::Ready, true, true, true, true, true, false, false, list, true },
+        { MaskStatus::Ready, true, true, false, true, true, true, true, list, true },
+        { MaskStatus::Loading, true, true, false, false, false, true, true, list, true },
+    };
+    for (uint32_t s = static_cast<uint32_t>(MaskStatus::Missing); s < kMaskStatusCount; ++s) {
+        cases.push_back({ static_cast<MaskStatus>(s), true, true, false, false, (s % 2u) != 0, false, false, list, (s % 2u) != 0 });
+    }
+    static constexpr std::pair<UiPage, AdvancedSubTab> kPages[] = {
+        { UiPage::Advanced, AdvancedSubTab::EdgeDimming }, { UiPage::Basic, AdvancedSubTab::ToneColor },
+        { UiPage::Advanced, AdvancedSubTab::Analysis }
+    };
+    for (const MaskCase& c : cases) {
+        UiStatusSnapshot st{};
+        st.presetName = presets.empty() ? L"Default" : presets[0];
+        st.presetDirty = true;
+        st.settings.displayPeakNits = 4000.0f;
+        st.settings.marginWhiteNits = 3999.0f;
+        if (c.selected) st.settings.uiMaskFile = c.longName ? longLeaf : shortLeaf;
+        st.settings.invertMask = c.invert && c.selected;
+        st.settings.preview = c.split ? DebugMode::Split : DebugMode::Off;
+        st.maskStatus = c.status;
+        st.maskCatalog = c.catalog;
+        st.maskUsable = c.usable;
+        st.maskRefreshing = c.refreshing;
+        st.maskOverlay = c.overlay;
+        if (c.notices) {
+            st.shotStatus = L"Saved WGC_HDR_20260101_000000-01_after.png (2.4 MB)";
+            st.presetError = L"Not saved: a different preset was loaded first. Click Save again.";
+        }
+        for (const auto& [page, tab] : kPages) {
+            UiViewState vs{};
+            vs.page = page;
+            vs.advTab = tab;
+            BuildLayout(widthDip, heightDip, 0.0f, st, windows, 0, presets, 0, vs, true);
+            if (!lastMetrics_.allFit || lastMetrics_.hasOverlap) {
+                outDetail = L"UI mask layout: " + lastMetrics_.firstIssue;
+                return false;
+            }
+            if (!VerifyItemOrder(outDetail)) return false;
+            if (!c.notices && page == UiPage::Basic && widthDip >= 960.0f && heightDip >= 760.0f && MaxScroll(heightDip) > 0.5f) {
+                outDetail = L"Basic page scrolls with a UI mask";
+                return false;
+            }
+            const float maxScroll = MaxScroll(heightDip);
+            std::vector<std::pair<UiControlId, float>> rows;
+            for (const auto& it : items_) {
+                if (it.kind == UiControlKind::Slider) {
+                    float trL = 0.0f, trR = 0.0f;
+                    ComputeSliderTrackBounds(it.rect, trL, trR, it.valueSplit, it.id == UiControlId::SldAplFloor);
+                    if (trR - trL < 60.0f) {
+                        outDetail = L"Slider track too short: " + it.label;
+                        return false;
+                    }
+                }
+                if (!it.isHeader && it.id != UiControlId::None) rows.push_back({ it.id, it.rect.top });
+            }
+            // Moving focus to any row brings the whole row into view, clear of the header and footer.
+            if (tab == AdvancedSubTab::EdgeDimming && maxScroll > 0.5f) {
+                for (const auto& [id, top] : rows) {
+                    float want = 0.0f;
+                    if (top + 26.0f > bodyClipBottom_ - 4.0f) want = top + 26.0f - (bodyClipBottom_ - 4.0f);
+                    BuildLayout(widthDip, heightDip, std::clamp(want, 0.0f, maxScroll), st, windows, 0, presets, 0, vs, false);
+                    const auto it = std::find_if(items_.begin(), items_.end(), [id = id](const UiControlItem& i) { return i.id == id; });
+                    UiControlItem hit{};
+                    if (it == items_.end() || it->rect.top < bodyClipTop_ || it->rect.bottom > bodyClipBottom_ ||
+                        HoverHitTest((it->rect.left + it->rect.right) * 0.5f, (it->rect.top + it->rect.bottom) * 0.5f, &hit) != id) {
+                        outDetail = L"A UI & Edges row cannot be brought fully into view";
+                        return false;
+                    }
+                }
+            }
+        }
+        if (!VerifyHelpFits(st, outDetail)) return false;
+        ++checkedCases;
     }
     return true;
 }
@@ -1784,16 +2062,20 @@ bool UiRenderer::VerifyDpiLayouts(std::wstring& outDetail) {
     std::vector<WindowListEntry> wins = { longWindow };
     std::vector<std::wstring> presets = { std::wstring(48, L'W') };
 
-    const float dpis[3] = { 96.0f, 144.0f, 192.0f };
-    const std::pair<float, float> sizes[4] = {
-        { 540.0f, 420.0f }, { 759.0f, 420.0f }, { 760.0f, 420.0f }, { 960.0f, 760.0f }
+    const float dpis[4] = { 96.0f, 120.0f, 144.0f, 192.0f };
+    const std::pair<float, float> sizes[5] = {
+        { 540.0f, 420.0f }, { 759.0f, 420.0f }, { 760.0f, 420.0f }, { 760.0f, 520.0f }, { 960.0f, 760.0f }
     };
 
     int checkedDisabledCount = 0;
+    int checkedMaskCases = 0;
     for (float dpi : dpis) {
         r.currentDpi_ = dpi;
-        for (const auto& sz : sizes) {
-            for (int stateKind = 0; stateKind < 3; ++stateKind) {
+        for (const auto& nominal : sizes) {
+            // Studio lays out whole device pixels converted back to DIPs.
+            const std::pair<float, float> sz{ std::floor(nominal.first * dpi / 96.0f) * 96.0f / dpi,
+                                              std::floor(nominal.second * dpi / 96.0f) * 96.0f / dpi };
+            for (int stateKind = 0; stateKind < 5; ++stateKind) {
                 UiStatusSnapshot st{};
                 st.presetName = presets[0];
                 st.presetDirty = true;
@@ -1823,10 +2105,19 @@ bool UiRenderer::VerifyDpiLayouts(std::wstring& outDetail) {
                     s.preview = DebugMode::Split;
                     s.split = 0.9975f;
                     s.toneCurve = ToneCurve::Rational;
+                    s.renofxStart = 0.5975f;
+                    s.renofxRamp = 3.9875f;
+                    s.renofxGamutExp = 0.9875f;
                     s.gamutTarget = GamutTarget::Bt2020;
                     s.shotMode = ShotMode::Pair;
                     s.shotSize = ShotSize::Lossless;
                     s.presentation = PresentationMode::Synchronized;
+                } else if (stateKind >= 3) { // RenoFX ITM with its color boost on, then at zero
+                    Settings& s = st.settings;
+                    s.toneCurve = ToneCurve::RenoFX;
+                    s.renofxStart = 0.5975f;
+                    s.renofxRamp = 3.9875f;
+                    s.renofxGamutExp = (stateKind == 3) ? 0.9875f : 0.0f;
                 } else {
                     st.state = OverlayState::Blocked;
                     st.hasAttachedTarget = true;
@@ -1865,6 +2156,37 @@ bool UiRenderer::VerifyDpiLayouts(std::wstring& outDetail) {
                         return false;
                     }
                     if (!r.VerifyItemOrder(outDetail)) return false;
+                    if (vs.page == UiPage::Advanced && vs.advTab == AdvancedSubTab::ToneColor) {
+                        // Only the chosen curve's sliders are live, and the values read as intended.
+                        const ToneCurve curve = st.settings.toneCurve;
+                        const std::wstring boost = FmtPercent(st.settings.renofxGamutExp);
+                        size_t seen = 0;
+                        for (const auto& it : r.Items()) {
+                            bool want = false;
+                            switch (it.id) {
+                            case UiControlId::CmbToneCurve:      want = it.valueText == std::wstring(CurveLabel(curve)) + L" v"; break;
+                            case UiControlId::SldExpansionStart: want = it.enabled == (curve == ToneCurve::SmoothPQ); break;
+                            case UiControlId::SldRationalShape:  want = it.enabled == (curve == ToneCurve::Rational); break;
+                            case UiControlId::SldRenofxStart:
+                            case UiControlId::SldRenofxRamp:     want = it.enabled == (curve == ToneCurve::RenoFX); break;
+                            case UiControlId::SldRenofxGamutExp: want = it.enabled == (curve == ToneCurve::RenoFX) && it.valueText == boost; break;
+                            case UiControlId::SldEmissiveLift:   want = it.enabled == (curve != ToneCurve::RenoFX); break;
+                            default: continue;
+                            }
+                            if (!want) {
+                                outDetail = L"Tone & Color row does not match the chosen curve: " + it.label;
+                                return false;
+                            }
+                            ++seen;
+                        }
+                        const bool note = std::any_of(r.rightNotes_.begin(), r.rightNotes_.end(), [](const auto& n) {
+                            return n.first.find(L"No effect") != std::wstring::npos;
+                        });
+                        if (seen != 7 || note != ColorRangeHasNoEffect(st.settings) || (note && curve == ToneCurve::RenoFX)) {
+                            outDetail = L"Tone & Color rows or the Color Range note are wrong for this curve";
+                            return false;
+                        }
+                    }
                     // Screenshot settings: the drawer or the Output & Shots page, never both.
                     const bool shotRowsShown = std::any_of(r.Items().begin(), r.Items().end(), [](const UiControlItem& it) {
                         return it.id == UiControlId::CmbShotMode;
@@ -1948,10 +2270,26 @@ bool UiRenderer::VerifyDpiLayouts(std::wstring& outDetail) {
             };
             UiViewState basicView{}; basicView.page = UiPage::Basic;
             UiViewState advToneView{}; advToneView.page = UiPage::Advanced; advToneView.advTab = AdvancedSubTab::ToneColor;
+            UiViewState advEdgeView{}; advEdgeView.page = UiPage::Advanced; advEdgeView.advTab = AdvancedSubTab::EdgeDimming;
             if (!checkDisabledHover(UiControlId::SldAplFloor, basicView, L"SldAplFloor") ||
-                !checkDisabledHover(UiControlId::SldLocalHighlightFloor, advToneView, L"SldLocalHighlightFloor")) {
+                !checkDisabledHover(UiControlId::SldLocalHighlightFloor, advToneView, L"SldLocalHighlightFloor") ||
+                !checkDisabledHover(UiControlId::SldRenofxStart, advToneView, L"SldRenofxStart") ||
+                !checkDisabledHover(UiControlId::SldRenofxRamp, advToneView, L"SldRenofxRamp") ||
+                !checkDisabledHover(UiControlId::SldRenofxGamutExp, advToneView, L"SldRenofxGamutExp") ||
+                !checkDisabledHover(UiControlId::BtnMaskNext, advEdgeView, L"BtnMaskNext") ||
+                !checkDisabledHover(UiControlId::ChkInvertMask, advEdgeView, L"ChkInvertMask") ||
+                !checkDisabledHover(UiControlId::ChkMaskOverlay, advEdgeView, L"ChkMaskOverlay") ||
+                !checkDisabledHover(UiControlId::SldMarginWhite, advEdgeView, L"SldMarginWhite") ||
+                !checkDisabledHover(UiControlId::BtnMatchEdgeWhite, advEdgeView, L"BtnMatchEdgeWhite")) {
                 return false;
             }
+            st.settings.toneCurve = ToneCurve::RenoFX;
+            if (!checkDisabledHover(UiControlId::SldEmissiveLift, advToneView, L"SldEmissiveLift") ||
+                !checkDisabledHover(UiControlId::SldExpansionStart, advToneView, L"SldExpansionStart") ||
+                !checkDisabledHover(UiControlId::SldRationalShape, advToneView, L"SldRationalShape")) {
+                return false;
+            }
+            if (!r.VerifyMaskLayouts(wins, presets, sz.first, sz.second, checkedMaskCases, outDetail)) return false;
         }
     }
 
@@ -1984,8 +2322,8 @@ bool UiRenderer::VerifyDpiLayouts(std::wstring& outDetail) {
 
     wchar_t summary[256]{};
     std::swprintf(summary, std::size(summary),
-                  L"3 DPIs x 4 sizes x 3 states x Basic+6 Adv tabs x drawer closed/open; unique IDs, focus order, 2-line help, 960x760 zero-scroll, %d disabled hover checks clean",
-                  checkedDisabledCount);
+                  L"4 DPIs x 5 sizes x 5 states x Basic+6 Adv tabs x drawer closed/open; unique IDs, focus order, 2-line help, 960x760 zero-scroll, %d disabled hover checks, %d UI mask states clean",
+                  checkedDisabledCount, checkedMaskCases);
     outDetail = summary;
     return true;
 }

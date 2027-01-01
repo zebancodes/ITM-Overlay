@@ -25,6 +25,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <vector>
 
@@ -87,7 +88,7 @@ constexpr UINT kMsgSmokeHitTest      = WM_APP + 30;
 // Settings (immutable snapshot published atomically to RenderLoop)
 // ============================================================================
 enum class SourceEotf : uint32_t { Gamma22 = 0, Gamma24 = 1, Srgb = 2 };
-enum class ToneCurve : uint32_t { SmoothPQ = 0, Rational = 1 };
+enum class ToneCurve : uint32_t { SmoothPQ = 0, Rational = 1, RenoFX = 2 }; // shown as PQ Quartic, Classic, RenoFX ITM
 enum class DebugMode : uint32_t { Off = 0, Split = 1, Heatmap = 2, Gate = 3, Gamut = 4, Clip = 5 };
 constexpr uint32_t kDebugModeCount = 6;
 enum class ShotMode : uint32_t { After = 0, Pair = 1, SideBySide = 2 };
@@ -98,6 +99,21 @@ enum class SourceMode : uint32_t { Unknown = 0, Sdr8 = 1, Native = 2 };
 enum class GamutTarget : uint32_t { Rec709 = 0, DisplayP3 = 1, Bt2020 = 2 };
 enum class DisplayStarter : uint32_t { MiniLed = 0, Oled = 1, Reference = 2 };
 
+// One PNG file name inside the masks folder, stored inline so Settings copies never allocate.
+// Built only by TryMaskLeaf: 1-48 ASCII characters plus ".png", zero-filled to the end. Empty means None.
+struct MaskLeaf {
+    std::array<char, 53> bytes{}; // 48 ASCII stem + ".png" + NUL
+    bool empty() const noexcept { return bytes[0] == 0; }
+    std::string_view view() const noexcept {
+        size_t n = 0;
+        while (n < bytes.size() && bytes[n] != 0) ++n;
+        return { bytes.data(), n };
+    }
+    bool operator==(const MaskLeaf&) const = default;
+};
+bool TryMaskLeaf(std::wstring_view input, MaskLeaf& out) noexcept;
+bool ValidStoredLeaf(const MaskLeaf& leaf) noexcept; // includes the canonical empty value
+
 struct Settings {
     SourceEotf sourceEotf = SourceEotf::Gamma22;
     float targetGamma = 2.2f;
@@ -107,6 +123,9 @@ struct Settings {
     ToneCurve toneCurve = ToneCurve::SmoothPQ;
     float expansionStart = 0.70f;
     float rationalShape = 2.0f;
+    float renofxStart = 0.15f;    // RenoFX ITM only: linear level where the boost begins
+    float renofxRamp = 1.0f;      // RenoFX ITM only: how early highlights rise
+    float renofxGamutExp = 0.75f; // RenoFX ITM only: share of the color expansion that is kept
     AdaptationMode adaptation = AdaptationMode::Off;
     float aplFloor = kDefaultAplFloor;
     float releaseSeconds = 0.75f;
@@ -144,6 +163,8 @@ struct Settings {
     ShotMode shotMode = ShotMode::After;
     ShotSize shotSize = ShotSize::Discord;
     bool shotIncludeHud = false;
+    MaskLeaf uiMaskFile{};    // empty: no custom UI mask
+    bool invertMask = false;  // always false while uiMaskFile is empty
 
     static bool IsFalseColorView(DebugMode d) {
         return d == DebugMode::Heatmap || d == DebugMode::Gamut || d == DebugMode::Clip;
@@ -173,6 +194,9 @@ struct Settings {
                IsFiniteRange(saturation, 0.0f, 1.5f) &&
                IsFiniteRange(expansionStart, 0.20f, 0.90f) &&
                IsFiniteRange(rationalShape, 1.3f, 4.0f) &&
+               IsFiniteRange(renofxStart, 0.05f, 0.60f) &&
+               IsFiniteRange(renofxRamp, 0.25f, 4.0f) &&
+               IsFiniteRange(renofxGamutExp, 0.0f, 1.0f) &&
                IsFiniteRange(aplFloor, 0.20f, 0.85f) &&
                IsFiniteRange(releaseSeconds, 0.05f, 5.0f) &&
                IsFiniteRange(emissiveLift, 0.0f, 0.35f) &&
@@ -193,13 +217,15 @@ struct Settings {
                IsFiniteRange(right, 0.0f, 0.5f) &&
                IsFiniteRange(split, 0.0f, 1.0f) &&
                static_cast<uint32_t>(sourceEotf) <= 2u &&
-               static_cast<uint32_t>(toneCurve) <= 1u &&
+               static_cast<uint32_t>(toneCurve) <= 2u &&
                static_cast<uint32_t>(adaptation) <= 1u &&
                static_cast<uint32_t>(gamutTarget) <= 2u &&
                static_cast<uint32_t>(preview) < kDebugModeCount &&
                static_cast<uint32_t>(shotMode) <= 2u &&
                static_cast<uint32_t>(shotSize) <= 1u &&
-               static_cast<uint32_t>(presentation) <= 1u;
+               static_cast<uint32_t>(presentation) <= 1u &&
+               ValidStoredLeaf(uiMaskFile) &&
+               !(uiMaskFile.empty() && invertMask);
     }
 
     Settings Clamped() const {
@@ -210,6 +236,9 @@ struct Settings {
         s.saturation          = std::clamp(std::isfinite(s.saturation) ? s.saturation : 1.0f, 0.0f, 1.5f);
         s.expansionStart      = std::clamp(std::isfinite(s.expansionStart) ? s.expansionStart : 0.70f, 0.20f, 0.90f);
         s.rationalShape       = std::clamp(std::isfinite(s.rationalShape) ? s.rationalShape : 2.0f, 1.3f, 4.0f);
+        s.renofxStart         = std::clamp(std::isfinite(s.renofxStart) ? s.renofxStart : 0.15f, 0.05f, 0.60f);
+        s.renofxRamp          = std::clamp(std::isfinite(s.renofxRamp) ? s.renofxRamp : 1.0f, 0.25f, 4.0f);
+        s.renofxGamutExp      = std::clamp(std::isfinite(s.renofxGamutExp) ? s.renofxGamutExp : 0.75f, 0.0f, 1.0f);
         s.aplFloor            = std::clamp(std::isfinite(s.aplFloor) ? s.aplFloor : kDefaultAplFloor, 0.20f, 0.85f);
         s.releaseSeconds      = std::clamp(std::isfinite(s.releaseSeconds) ? s.releaseSeconds : 0.75f, 0.05f, 5.0f);
         s.emissiveLift        = std::clamp(std::isfinite(s.emissiveLift) ? s.emissiveLift : 0.20f, 0.0f, 0.35f);
@@ -228,11 +257,14 @@ struct Settings {
         s.left                = std::clamp(std::isfinite(s.left) ? s.left : 0.0f, 0.0f, 0.5f);
         s.right               = std::clamp(std::isfinite(s.right) ? s.right : 0.0f, 0.0f, 0.5f);
         s.split               = std::clamp(std::isfinite(s.split) ? s.split : 0.5f, 0.0f, 1.0f);
+        if (!ValidStoredLeaf(s.uiMaskFile)) s.uiMaskFile = {};
+        if (s.uiMaskFile.empty()) s.invertMask = false;
         return s;
     }
 
     // Every field is persisted in a preset, so memberwise equality is "matches the saved file".
     bool operator==(const Settings& o) const = default;
+    bool PersistedEquals(const Settings& o) const { return *this == o; }
 
     bool ColorEquals(const Settings& o) const {
         return sourceEotf == o.sourceEotf &&
@@ -243,6 +275,9 @@ struct Settings {
                toneCurve == o.toneCurve &&
                expansionStart == o.expansionStart &&
                rationalShape == o.rationalShape &&
+               renofxStart == o.renofxStart &&
+               renofxRamp == o.renofxRamp &&
+               renofxGamutExp == o.renofxGamutExp &&
                adaptation == o.adaptation &&
                aplFloor == o.aplFloor &&
                releaseSeconds == o.releaseSeconds &&
@@ -256,8 +291,11 @@ struct Settings {
     }
 
     void ApplyDisplayStarter(DisplayStarter starter) {
-        // Always preserve the user's calibrated display peak & paper white!
+        // Always preserve the user's calibrated display peak, paper white and UI mask!
         toneCurve = ToneCurve::SmoothPQ;
+        renofxStart = 0.15f;
+        renofxRamp = 1.0f;
+        renofxGamutExp = 0.75f;
         gamutTarget = GamutTarget::DisplayP3;
         saturation = 1.0f;
         localHighlights = false;
@@ -271,7 +309,10 @@ struct Settings {
             adaptation = AdaptationMode::SmoothAsymmetric;
             aplFloor = 0.35f;
             marginDimmer = true;
-            marginWhiteNits = std::clamp(paperWhiteNits, 80.0f, std::max(displayPeakNits, paperWhiteNits));
+            // The limit is shared with the UI mask, so a selected mask keeps the calibrated value.
+            if (uiMaskFile.empty()) {
+                marginWhiteNits = std::clamp(paperWhiteNits, 80.0f, std::max(displayPeakNits, paperWhiteNits));
+            }
             break;
         case DisplayStarter::Oled:
             emissiveLift = 0.20f;
@@ -293,13 +334,51 @@ struct Settings {
 };
 
 // ============================================================================
+// Custom UI mask runtime objects. Never members of Settings, never saved.
+// ============================================================================
+struct DecodedMask {
+    uint32_t width = 0, height = 0;
+    std::vector<uint8_t> r8; // coverage, top-down, tightly packed
+};
+using MaskPixels = std::shared_ptr<const DecodedMask>;
+
+struct MaskFrameState {
+    uint64_t revision = 0;  // advances on every change that can alter the picture
+    uint64_t contentId = 0; // unique per committed payload or clear
+    MaskLeaf leaf{};
+    MaskPixels pixels{};
+    bool overlay = false;   // requested temporary cyan view
+};
+
+enum class MaskStatus : uint8_t {
+    None, Loading, Ready, Missing, Folder, Unsafe, TooLarge,
+    InvalidPng, ReadFailed, NoMemory, WorkerFailed, UploadFailed
+};
+constexpr uint32_t kMaskStatusCount = 12;
+inline bool IsMaskError(MaskStatus s) { return s >= MaskStatus::Missing; }
+
+struct MaskCatalog {
+    uint64_t serial = 0;          // advances only when the list itself changes
+    std::vector<MaskLeaf> leaves; // sorted real files, excludes None
+    bool truncated = false;
+};
+
+// What the render thread last did with one payload, on one device.
+struct MaskRenderResult {
+    uint64_t contentId = 0;
+    uint64_t deviceSerial = 0;
+    bool uploadFailed = false;
+    uint64_t changes = 0; // advances on every new result, including invalidation at teardown
+};
+
+// ============================================================================
 // Field-level settings edits: applied by the host to the LATEST settings, so two
 // Studio clicks queued before one drain can never overwrite each other.
 // ============================================================================
 enum class SettingField : uint32_t {
     None = 0,
     SourceEotfF, TargetGamma, PaperWhite, DisplayPeak, Saturation, ToneCurveF,
-    ExpansionStart, RationalShape, Adaptation, AplFloor, ReleaseSeconds,
+    ExpansionStart, RationalShape, RenofxStart, RenofxRamp, RenofxGamutExp, Adaptation, AplFloor, ReleaseSeconds,
     EmissiveLift, GamutTargetF, HighlightSat, SpecularBlowout,
     LocalHighlights, LocalHighlightFloor, OutputDither,
     Rcas, RcasAmount,
@@ -307,7 +386,7 @@ enum class SettingField : uint32_t {
     AnimateTaps, MarginDimmer, MarginWhite, MarginFeather, Top, Bottom, Left, Right,
     Preview, Split, Presentation,
     AnalysisOverlay, ShowMetricsHud, ShowWaveform, ShowCie,
-    ShotModeF, ShotSizeF, ShotIncludeHud
+    ShotModeF, ShotSizeF, ShotIncludeHud, InvertMask
 };
 enum class SettingOp : uint32_t { Set = 0, Toggle = 1, Cycle = 2 };
 
@@ -320,9 +399,12 @@ inline void VisitSettingField(Settings& s, SettingField f, Fn&& fn) {
     case SettingField::PaperWhite:          fn(s.paperWhiteNits, 0u); break;
     case SettingField::DisplayPeak:         fn(s.displayPeakNits, 0u); break;
     case SettingField::Saturation:          fn(s.saturation, 0u); break;
-    case SettingField::ToneCurveF:          fn(s.toneCurve, 2u); break;
+    case SettingField::ToneCurveF:          fn(s.toneCurve, 3u); break;
     case SettingField::ExpansionStart:      fn(s.expansionStart, 0u); break;
     case SettingField::RationalShape:       fn(s.rationalShape, 0u); break;
+    case SettingField::RenofxStart:         fn(s.renofxStart, 0u); break;
+    case SettingField::RenofxRamp:          fn(s.renofxRamp, 0u); break;
+    case SettingField::RenofxGamutExp:      fn(s.renofxGamutExp, 0u); break;
     case SettingField::Adaptation:          fn(s.adaptation, 2u); break;
     case SettingField::AplFloor:            fn(s.aplFloor, 0u); break;
     case SettingField::ReleaseSeconds:      fn(s.releaseSeconds, 0u); break;
@@ -360,6 +442,7 @@ inline void VisitSettingField(Settings& s, SettingField f, Fn&& fn) {
     case SettingField::ShotModeF:           fn(s.shotMode, 3u); break;
     case SettingField::ShotSizeF:           fn(s.shotSize, 2u); break;
     case SettingField::ShotIncludeHud:      fn(s.shotIncludeHud, 2u); break;
+    case SettingField::InvertMask:          fn(s.invertMask, 2u); break;
     case SettingField::None: break;
     }
 }
@@ -401,10 +484,11 @@ struct alignas(16) FrameCB {
     float aplLow = kDefaultAplLow, aplHigh = kDefaultAplHigh, aplFloor = kDefaultAplFloor, hdrRatio = kDefaultHdrRatio; // 144
     uint32_t transport = 0, freshFrame = 0, sourceMode = 0, gamutTarget = 1; // 160
     float emissiveLift = 0.20f, highlightSat = 0.0f, specularBlowout = 0.0f, localHighlightFloor = 0.35f; // 176
-    uint32_t hansW = 0, hansH = 0, pad1 = 0, pad2 = 0;                       // 192
+    uint32_t hansW = 0, hansH = 0, maskActive = 0, maskInvert = 0;           // 192
+    float renofxStart = 0.15f, renofxRamp = 1.0f, renofxGamutExp = 0.75f, padReno = 0.0f; // 208
 };
 
-static_assert(sizeof(FrameCB) == 208, "FrameCB must be exactly 208 bytes");
+static_assert(sizeof(FrameCB) == 224 && alignof(FrameCB) == 16, "FrameCB must be exactly 224 bytes");
 static_assert(offsetof(FrameCB, invSizeX) == 16, "FrameCB.invSize offset");
 static_assert(offsetof(FrameCB, sourceEotf) == 32, "FrameCB.sourceEotf offset");
 static_assert(offsetof(FrameCB, paper) == 48, "FrameCB.paper offset");
@@ -423,8 +507,11 @@ static_assert(offsetof(FrameCB, specularBlowout) == 184, "FrameCB.specularBlowou
 static_assert(offsetof(FrameCB, localHighlightFloor) == 188, "FrameCB.localHighlightFloor offset");
 static_assert(offsetof(FrameCB, hansW) == 192, "FrameCB.hansW offset");
 static_assert(offsetof(FrameCB, hansH) == 196, "FrameCB.hansH offset");
-static_assert(offsetof(FrameCB, pad1) == 200, "FrameCB.pad1 offset");
-static_assert(offsetof(FrameCB, pad2) == 204, "FrameCB.pad2 offset");
+static_assert(offsetof(FrameCB, maskActive) == 200, "FrameCB.maskActive offset");
+static_assert(offsetof(FrameCB, maskInvert) == 204, "FrameCB.maskInvert offset");
+static_assert(offsetof(FrameCB, renofxStart) == 208, "FrameCB.renofxStart offset");
+static_assert(offsetof(FrameCB, renofxRamp) == 212, "FrameCB.renofxRamp offset");
+static_assert(offsetof(FrameCB, renofxGamutExp) == 216, "FrameCB.renofxGamutExp offset");
 
 struct TileRecord {
     uint32_t valid = 0;
@@ -955,6 +1042,16 @@ struct UiStatusSnapshot {
     HotkeyConfig hotkeys{};
     std::wstring shotStatus; // transient screenshot status (empty when expired)
     bool shotStatusIsError = false;
+
+    // Custom UI mask. The selected file is settings.uiMaskFile.
+    std::shared_ptr<const MaskCatalog> maskCatalog;
+    MaskStatus maskStatus = MaskStatus::None;
+    bool maskUsable = false;     // decoded data for the selected file, no reported upload failure
+    bool maskRefreshing = false;
+    bool maskOverlay = false;
+    uint64_t maskContentId = 0;
+    uint32_t maskWidth = 0;
+    uint32_t maskHeight = 0;
 };
 
 // [P0-1] Typed mailbox commands executed strictly on the Main/Overlay thread.
@@ -985,7 +1082,10 @@ enum class HostCommandType : uint32_t {
     UndoLastChange,
     MatchEdgeWhite,
     MatchDisplayPeak,
-    DragDisplayPeak
+    DragDisplayPeak,
+    CycleMask,
+    RefreshMasks,
+    ToggleMaskOverlay
 };
 
 enum class PrimaryActionKind : uint32_t {
@@ -1013,6 +1113,10 @@ struct HostCommand {
     uint64_t gestureId = 0;     // DragDisplayPeak: one mouse drag
     bool onlyIfActive = false;  // SavePreset: refuse if another preset became active since the click
     uint64_t presetOpToken = 0; // Load / Save: identifies this request in the status snapshot
+    int maskStep = 0;                   // CycleMask: -1 or +1 from the latest selection
+    uint64_t maskCatalogSerial = 0;     // CycleMask: the list that was on screen
+    MaskLeaf expectedMaskLeaf{};        // InvertMask edit / ToggleMaskOverlay: the file the click was about
+    uint64_t expectedMaskContentId = 0; // ToggleMaskOverlay (flag = only turn off)
     uint64_t panicEpoch = 0; // stamped on enqueue; commands older than the last Stop/Panic are dropped
 };
 
@@ -1102,8 +1206,31 @@ struct AppSharedState {
     std::atomic<uint32_t> testInjectOverRangeFrameOnce{0};  // next rendered raw frame is native-range
     std::atomic<uint32_t> testInjectTearingInvalidCall{0};  // next Present reports tearing INVALID_CALL
     std::wstring testScreenshotDir;                         // under mutex; empty = <exe>\\screenshots
-    std::wstring testPresetsDir;                            // under mutex; empty = <exe>\\presets
+    std::wstring testPresetsDir;                            // under mutex; empty = <exe>\\presets, if allowed below
+    bool presetAppFolderIo = false;                         // under mutex; only the normal GUI: may use <exe>\\presets
     std::atomic<float> testReportedPeakNits{0.0f};          // nonzero: every enumeration reports this (<0: unknown)
+
+    // Custom UI mask. Everything here except the atomics is under mutex.
+    MaskFrameState maskFrame{};
+    MaskRenderResult maskRender{};
+    bool enableMaskIo = false;      // no worker, no folder access unless set
+    bool maskAppFolderIo = false;   // only the normal GUI: may use <exe>\\masks
+    std::wstring testMasksDir;      // private absolute "...\\masks" folder for tests
+    std::atomic<uint64_t> testHideCalls{0};           // HideOverlayImmediate() calls
+    std::atomic<uint64_t> testMaskUploads{0};         // real mask textures created by the render loop
+    std::atomic<bool> testMaskProbe{false};           // sample every frame just before Present
+    std::atomic<uint32_t> testInjectMaskUploadFail{0};
+    struct MaskProbeSample {
+        uint64_t presents = 0;   // presented count including this frame
+        uint64_t contentId = 0;  // resident content the frame was drawn with; 0 = no mask
+        uint64_t revision = 0;
+        uint64_t settingsVersion = 0;
+        bool leafMatches = true; // resident file is the file selected in the frame's settings
+        float left[3]{};         // scRGB at 1/4 of the width, middle row
+        float right[3]{};        // scRGB at 3/4 of the width, middle row
+    };
+    MaskProbeSample testMaskProbeSample{};
+    uint64_t testMaskStaleCommits = 0; // presented frames whose mask did not belong to their settings
 
     std::atomic<uint32_t> testInjectSafetyReadFail{0};      // nonzero: safety readbacks fail
     std::atomic<bool> testSuppressTelemetry{false};         // telemetry worker publishes nothing

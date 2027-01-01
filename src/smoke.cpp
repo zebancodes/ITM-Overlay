@@ -174,7 +174,7 @@ void PumpMsgs() {
 // Grey code of the helper window: above the expansion knee, so SDR and HDR values differ.
 constexpr int kSmokeCode = 224;
 
-// Independent CPU oracle for a neutral SDR code at level 1000, W=203, P=1207, Smooth PQ
+// Independent CPU oracle for a neutral SDR code at level 1000, W=203, P=1207, PQ Quartic
 double OracleNeutralScrgbNits(int code, double W = 203.0, double P = 1207.0) {
     double y = std::pow(static_cast<double>(code) / 255.0, 2.2);
     double sdr = W * y;

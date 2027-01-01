@@ -81,6 +81,7 @@ try {
         'src\gpu_pipeline.cpp',
         'src\telemetry.cpp',
         'src\profiles.cpp',
+        'src\ui_mask.cpp',
         'src\render_loop.cpp',
         'src\overlay.cpp',
         'src\ui_renderer.cpp',
