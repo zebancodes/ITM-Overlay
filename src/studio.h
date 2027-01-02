@@ -32,11 +32,19 @@ public:
         uint64_t catalogSerial = 0;
         MaskLeaf leaf{};
         uint64_t contentId = 0;
+        bool invertMask = false;
+        uint64_t learnSession = 0;
+        LearnHudState learnState = LearnHudState::Idle;
+        bool learnSaving = false;
+        uint64_t learnIncluded = 0;
+        int learnRegion = -1; // the area under the pointer
     };
     static MaskIntent MaskIntentOf(const UiStatusSnapshot& st);
     static bool MaskIntentHolds(UiControlId id, const MaskIntent& pressed, const UiStatusSnapshot& fresh);
     // The command for a mask control, bound to the state in `st`. False: not a mask control.
     static bool MaskCommandForClick(UiControlId id, const UiStatusSnapshot& st, HostCommand& out);
+    // The same for the Learn HUD controls. `region` matters only for the picture.
+    static bool LearnCommandForClick(UiControlId id, const UiStatusSnapshot& st, int region, HostCommand& out);
     // Slider values are decimal ticks for pointer and keyboard alike, rounded to float once at the end.
     static float SliderValueAt(const UiControlItem& it, float xDip, bool fine);
     static float StepSliderValue(float val, float dirSteps, float step, float minVal, float maxVal);
@@ -93,6 +101,7 @@ private:
     void StepFocusedSlider(int quarterSteps, bool toEdge, bool toMin);
     bool ControlEnabledNow(UiControlId id) const;
     bool CycleFocusedMask(int dir); // left / right on either mask arrow
+    bool CycleLearnRegion(int dir); // left / right on the Learn HUD picture
     void SetFocusedControl(UiControlId id);
     void MoveFocus(int dir);
     bool PromptSaveAsPreset(std::wstring& outName, bool& outReplace);

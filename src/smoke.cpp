@@ -260,6 +260,28 @@ struct SmokeDda {
     }
 };
 
+// Blocks of four pixels, moved by whole blocks about fifteen times a second in a slow zigzag, so a sample
+// of this tiny window still shows clear movement in both directions.
+void DrawPanFrame(double ms, std::vector<uint32_t>& pixels) {
+    const auto step = static_cast<int>(ms / 62.0);
+    auto zigzag = [](int v, int half) { const int p = v % (2 * half); return p < half ? p : 2 * half - p; };
+    const int ox = zigzag(step, 23), oy = zigzag(step, 7);
+    const int w = static_cast<int>(g_helperW), h = static_cast<int>(g_helperH);
+    for (int y = 0; y < h; ++y) {
+        for (int x = 0; x < w; ++x) {
+            uint32_t v = 0;
+            if (x >= 4 && x < 36 && y >= 4 && y < 16) { // the fixed bar: bright, with a dark line around it
+                v = (x < 8 || x >= 32 || y < 8 || y >= 12) ? 12u : 240u;
+            } else {
+                uint32_t n = static_cast<uint32_t>(x / 4 + ox) * 374761393u + static_cast<uint32_t>(y / 4 + oy) * 668265263u;
+                n = (n ^ (n >> 13)) * 1274126177u;
+                v = 30u + ((n ^ (n >> 16)) & 255u) * 190u / 255u;
+            }
+            pixels[static_cast<size_t>(y) * g_helperW + x] = 0xFF000000u | (v * 0x010101u);
+        }
+    }
+}
+
 } // namespace
 
 bool ParseSmokeHelperArgs(int argc, const wchar_t* const* argv, SmokeHelperArgs& out) {
@@ -278,7 +300,7 @@ bool ParseSmokeHelperArgs(int argc, const wchar_t* const* argv, SmokeHelperArgs&
     if (!ParseStrictU32(argv[6], parentPid) || !ParseStrictHex64(argv[7], token)) return false;
     if (argc == 9) {
         const std::wstring m = argv[8];
-        if (!m.empty() && m != L"noime" && m != L"static") return false;
+        if (!m.empty() && m != L"noime" && m != L"static" && m != L"pan") return false;
         out.mode = m;
     }
     out.reserved = { l, t, r, b };
@@ -318,8 +340,11 @@ int RunSmokeHelper() {
     const std::wstring& mode = args.mode;
 
     // "noime": no hidden IME window above the target. "static": stop presenting after a few frames.
+    // "pan": scenery that moves as if a camera looked around, behind a bar that stays put.
     if (mode == L"noime") ImmDisableIME(0);
     const bool staticSource = (mode == L"static");
+    const bool panSource = (mode == L"pan");
+    const double panStartMs = QpcNowMs();
 
     WNDCLASSEXW wc{};
     wc.cbSize = sizeof(wc);
@@ -391,6 +416,7 @@ int RunSmokeHelper() {
                 if (bb && !(staticSource && seq >= 3)) {
                     pixels.assign(static_cast<size_t>(g_helperW) * g_helperH,
                                   0xFF000000u | (kSmokeCode * 0x010101u));
+                    if (panSource) DrawPanFrame(QpcNowMs() - panStartMs, pixels);
                     pixels.back() = 0xFF000000u | ((++seq) & 255u);
                     ctx->UpdateSubresource(bb.Get(), 0, nullptr, pixels.data(), 4u * g_helperW, 0);
                     sc->Present(1, 0);

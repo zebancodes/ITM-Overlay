@@ -5,6 +5,7 @@
 #include "profiles.h"
 #include "render_loop.h"
 #include "ui_mask.h"
+#include "hud_learner.h"
 #include "ui_renderer.h"
 #include "screenshot.h"
 #include "studio.h"
@@ -23,6 +24,129 @@
 #include <winioctl.h>
 
 namespace wgc_itm {
+
+// What the Learn HUD races need to see and set: a recording without a game, and a result nobody has taken yet.
+struct LearnHostProbe {
+    static LearnHudWorker& Worker(OverlayHost& h) { return h.learnWorker_; }
+    static uint64_t BeginRun(OverlayHost& h, uint32_t srcW, uint32_t srcH) {
+        h.learnRun_ = ++h.learnRunSerial_;
+        h.learnWorker_.Begin(h.learnRun_, srcW, srcH, h.learnBase_, h.learnBaseInvert_);
+        h.learn_.state = LearnHudState::Recording;
+        return h.learnRun_;
+    }
+    static void FinishRun(OverlayHost& h) {
+        h.learnWorker_.Finish(h.learnRun_);
+        h.learn_.state = LearnHudState::Processing;
+    }
+    static void BindTo(OverlayHost& h, HWND target) { // as if it had been recorded on a window; null: none
+        h.learnTarget_ = {};
+        h.learnTarget_.hwnd = target;
+        h.learnAttachId_ = target ? 1 : 0;
+    }
+    static void MoveTo(OverlayHost& h, HWND other) { // HDR now runs on another window
+        h.target_.valid = other != nullptr;
+        h.target_.hwnd = other;
+        h.CheckLearnAborts();
+        h.target_ = {};
+    }
+    static bool Saving(const OverlayHost& h) { return h.LearnSaving(); }
+    static bool HoldsDraft(const OverlayHost& h) { return h.learnHoldDraft_; }
+    static uint64_t HoldSerial(const OverlayHost& h) { return h.learnHoldMaskSerial_; }
+    static uint64_t MaskRequestSerial(const OverlayHost& h) { return h.maskRequestSerial_; }
+    static bool MaskRefreshing(const OverlayHost& h) { return h.maskRefreshing_; }
+    static size_t ResultsWaiting(LearnHudWorker& w) {
+        std::lock_guard<std::mutex> lock(w.mutex_);
+        return w.events_.size();
+    }
+};
+
+// Learn HUD: the thumbnails behind a verdict, and how old the one for slow movement is.
+struct HudLearnerProbe {
+    static const std::vector<uint8_t>& Thumb(const HudLearner& l) { return l.ref_.thumb; }
+    static const std::vector<uint8_t>& SlowThumb(const HudLearner& l) { return l.slowThumb_; }
+    static uint32_t SlowAge(const HudLearner& l) { return l.slowAge_; }
+};
+
+// The render loop's own safety and Learn HUD steps on an offscreen picture, in the order Run() takes them.
+struct RenderLoopProbe {
+    std::shared_ptr<AppSharedState> sh = std::make_shared<AppSharedState>();
+    LearnHudWorker worker;
+    RenderLoop loop{ sh, nullptr, &worker };
+    ComPtr<ID3D11Texture2D> tex;
+    ComPtr<ID3D11RenderTargetView> rtv;
+    std::vector<uint16_t> back;
+    static constexpr uint32_t W = 96, H = 32;
+    static constexpr uint64_t kRun = 1;
+
+    bool Init(ID3D11Device* dev, ID3D11DeviceContext* ctx, std::wstring& err) {
+        loop.pipeline_.SetErrorSinks(&sh->errorCount, &sh->injectedErrorCount);
+        if (!worker.Start() || !loop.pipeline_.Init(dev, ctx, err)) return false;
+        D3D11_TEXTURE2D_DESC td{};
+        td.Width = W;
+        td.Height = H;
+        td.MipLevels = td.ArraySize = td.SampleDesc.Count = 1;
+        td.Format = DXGI_FORMAT_R16G16B16A16_FLOAT;
+        td.BindFlags = D3D11_BIND_RENDER_TARGET;
+        if (FAILED(dev->CreateTexture2D(&td, nullptr, tex.GetAddressOf())) || FAILED(dev->CreateRenderTargetView(tex.Get(), nullptr, rtv.GetAddressOf()))) return false;
+        worker.Begin(kRun, W, H, nullptr, false);
+        loop.latchAttachId_ = loop.pipelineAttachId_ = 1;
+        loop.learnRun_ = kRun;
+        loop.learnReport_.run = kRun;
+        loop.learnUnsafeBase_ = loop.pipeline_.LearnUnsafeDrops();
+        loop.PublishLearnReport();
+        return true;
+    }
+    // One new picture. Reading it back lets the GPU finish without looking at the safety result.
+    bool Draw(float value, bool sample = true) {
+        std::vector<uint16_t> px(static_cast<size_t>(W) * H * 4, DirectX::PackedVector::XMConvertFloatToHalf(value));
+        for (size_t i = 3; i < px.size(); i += 4) px[i] = DirectX::PackedVector::XMConvertFloatToHalf(1.0f);
+        std::wstring err;
+        FrameRunParams fp{};
+        fp.width = W;
+        fp.height = H;
+        fp.sourceMode = SourceMode::Sdr8;
+        fp.resetPrevStateBuffer = loop.submissionSerial_ == 0;
+        fp.latchBypass = loop.attachmentBypassLatched_;
+        fp.captureLearn = sample;
+        fp.safetySubmission = ++loop.submissionSerial_;
+        PipelineRunResult r{};
+        uint32_t w = 0, h = 0;
+        if (!loop.pipeline_.UploadRawPixels(px.data(), W * 8, W, H, err) || !loop.pipeline_.ExecuteFrame(fp, rtv.Get(), r)) return false;
+        if (sample) loop.NoteLearnFrame(r);
+        return loop.pipeline_.ReadbackTexture(tex.Get(), back, w, h) && r.learnQueued == sample;
+    }
+    void FailReads(bool on) { sh->testInjectSafetyReadFail.store(on ? 1u : 0u); }
+    void Heartbeat() {
+        loop.PollSafety();
+        loop.PollLearn();
+    }
+    void Gate() { // right after a Present that has to be proven safe
+        loop.pipeline_.TestFailSafetyReads(sh->testInjectSafetyReadFail.load() != 0);
+        loop.ApplySafety(loop.pipeline_.FlushSafety());
+        if (loop.attachmentBypassLatched_) loop.LatchBypass();
+    }
+    void EndRun() { // what Run() does once the host has ended the recording
+        loop.learnRun_ = 0;
+        loop.ReleaseLearn();
+    }
+    void TearDown() { loop.TearDownGpuObjects(false); }
+    void Latch() { loop.LatchBypass(); }
+    bool Latched() const { return loop.attachmentBypassLatched_; }
+    bool Unresolved() const { return loop.safety_.unresolved; }
+    uint32_t Pending() const { return loop.pipeline_.LearnPending(); }
+    bool Empty() const { return Pending() == 0 && !loop.pipeline_.HasLearnResources() && loop.learnTexels_.capacity() == 0 && !sh->testLearnResources.load(); }
+    // Exactly these numbers, here and as the host sees them.
+    bool Counts(uint32_t queued, uint32_t unsafeDropped, uint32_t delivered) {
+        LearnRenderReport want;
+        want.run = kRun;
+        want.eligible = want.queued = queued;
+        want.unsafeDropped = unsafeDropped;
+        want.mapped = want.submitted = delivered;
+        std::lock_guard<std::mutex> lock(sh->mutex);
+        return loop.learnReport_ == want && sh->learnRender == want && sh->testLearnSamples.load() == delivered && sh->errorCount.load() == 0;
+    }
+    static_assert(noexcept(std::declval<RenderLoop&>().DropUnsafeLearn()) && noexcept(std::declval<RenderLoop&>().TearDownGpuObjects(false)));
+};
 
 namespace {
 
@@ -1420,6 +1544,135 @@ bool CheckUiContracts(std::string& why) {
         now.maskOverlay = true;
         if (!ControlStudio::MaskCommandForClick(UiControlId::CmbPreview, now, c) ||
             c.type != HostCommandType::ToggleMaskOverlay || !c.flag) return fail("mask_view_exit");
+    }
+
+    // Learn HUD: what each state allows, and clicks that outlived what they were about.
+    {
+        using S = LearnHudState;
+        auto draft = std::make_shared<LearnHudDraft>();
+        draft->srcW = 64; draft->srcH = 64;
+        draft->cellsW = draft->cellsH = 16;
+        draft->labels.assign(256, 0);
+        for (size_t i = 0; i < 32; ++i) draft->labels[i] = 1;
+        draft->labels[200] = 2;
+        draft->thumb = draft->labels;
+        draft->regions = { LearnRegion{ 0, 0, 16, 2, 32, {} }, LearnRegion{ 8, 12, 9, 13, 1, {} } };
+        if (draft->RegionAt(0.5f, 0.05f, 0.0f) != 0 || draft->RegionAt(8.5f / 16, 12.5f / 16, 0.0f) != 1 || draft->RegionAt(0.1f, 0.6f, 1.0f) != -1 ||
+            draft->RegionAt(0.5f, 0.7f, 2.0f) != 1 || draft->RegionAt(-0.01f, 0.0f, 9.0f) != -1 || draft->RegionAt(NAN, 0.0f, 9.0f) != -1 ||
+            draft->AllRegions() != 3) return fail("learn_region_at");
+        {
+            // An L, and two small areas with a gap between them. Empty space is nobody's, except within five DIPs
+            // of a real cell; the picture is drawn at two DIPs per cell.
+            LearnHudStatus shape{};
+            auto d = std::make_shared<LearnHudDraft>();
+            d->cellsW = 224; d->cellsH = 128;
+            d->srcW = 896; d->srcH = 512;
+            d->labels.assign(224u * 128u, 0);
+            auto paint = [&d](uint32_t x0, uint32_t y0, uint32_t x1, uint32_t y1, uint8_t label) {
+                for (uint32_t y = y0; y < y1; ++y) for (uint32_t x = x0; x < x1; ++x) d->labels[static_cast<size_t>(y) * 224 + x] = label;
+            };
+            paint(8, 9, 15, 50, 1);
+            paint(8, 43, 53, 50, 1);
+            paint(100, 20, 110, 30, 2);
+            paint(117, 20, 125, 28, 3);
+            d->regions = { LearnRegion{ 8, 9, 53, 50, 553, {} }, LearnRegion{ 100, 20, 110, 30, 100, {} }, LearnRegion{ 117, 20, 125, 28, 64, {} } };
+            shape.draft = d;
+            UiControlItem map{};
+            map.rect = D2D1::RectF(5.0f, 60.0f, 453.0f, 316.0f);
+            auto at = [&](float cx, float cy) { return UiRenderer::LearnRegionAt(map, shape, 5.0f + 2.0f * cx, 60.0f + 2.0f * cy); };
+            auto exact = [&](float cx, float cy, float slop) { return d->RegionAt(cx / 224.0f, cy / 128.0f, slop); };
+            if (at(35.5f, 23.5f) != -1 || exact(35.5f, 23.5f, 0.0f) != -1 || at(11.5f, 23.5f) != 0 || at(35.5f, 46.5f) != 0) return fail("learn_region_corner");
+            if (at(17.0f, 23.5f) != 0 || at(17.75f, 23.5f) != -1 || at(35.5f, 41.0f) != 0 || exact(17.0f, 23.5f, 0.0f) != -1 ||
+                exact(17.0f, 23.5f, NAN) != -1 || exact(17.0f, 23.5f, -3.0f) != -1 || exact(35.5f, 23.5f, 30.0f) != 0) return fail("learn_region_near_arm");
+            // Exactly 5.00 DIPs straight away from an edge still counts, 5.02 does not: left, right, top, bottom.
+            if (at(5.5f, 23.5f) != 0 || at(17.5f, 23.5f) != 0 || at(55.5f, 46.5f) != 0 || at(11.5f, 6.5f) != 0 || at(35.5f, 40.5f) != 0 ||
+                at(30.5f, 52.5f) != 0) return fail("learn_region_at_5_00_dip");
+            if (at(5.49f, 23.5f) != -1 || at(17.51f, 23.5f) != -1 || at(55.51f, 46.5f) != -1 || at(11.5f, 6.49f) != -1 || at(35.5f, 40.49f) != -1 ||
+                at(30.5f, 52.51f) != -1 || at(35.0f, 23.0f) != -1) return fail("learn_region_at_5_02_dip");
+            if (at(113.5f, 24.5f) != -1 || at(112.0f, 24.5f) != 1 || at(115.0f, 24.5f) != 2 || exact(113.0f, 24.5f, 5.0f) != 1 ||
+                exact(114.0f, 24.5f, 5.0f) != 2 || draft->RegionAt(8.5f / 16, 7.0f / 16, 6.0f) != 1) return fail("learn_region_gap");
+        }
+        for (uint32_t bits = 0; bits < (kLearnHudStateCount + 1) * 4u; ++bits) {
+            UiStatusSnapshot u{};
+            const bool saving = bits / 4u == kLearnHudStateCount; // the last round: the mask is being written
+            u.learn.state = saving ? S::Processing : static_cast<S>(bits / 4u);
+            u.learn.saving = saving;
+            u.learn.session = 7;
+            const bool busy = u.learn.state != S::Idle && u.learn.state != S::Failed, review = u.learn.state == S::Review;
+            if (review) u.learn.draft = draft;
+            u.learn.included = (bits & 1u) ? 3 : 0;
+            u.settings.uiMaskFile = LeafOf(L"mask a.png");
+            u.maskUsable = (bits & 2u) != 0;
+            u.maskStatus = u.maskUsable ? MaskStatus::Ready : MaskStatus::Missing;
+            const std::pair<UiControlId, bool> want[] = {
+                { UiControlId::BtnLearnHud, !busy }, { UiControlId::BtnLearnAdd, !busy && u.maskUsable }, { UiControlId::BtnLearnCancel, busy && !saving },
+                { UiControlId::LearnRegionMap, review }, { UiControlId::BtnLearnRetry, review }, { UiControlId::BtnLearnSave, review && (bits & 1u) != 0 },
+                { UiControlId::BtnMaskPrev, !busy }, { UiControlId::BtnMaskNext, !busy }, { UiControlId::ChkInvertMask, !busy },
+                { UiControlId::ChkMaskOverlay, !busy && u.maskUsable }, { UiControlId::BtnMaskRefresh, true }
+            };
+            for (const auto& [id, on] : want) {
+                if (ControlStudio::IsControlEnabledFresh(id, u, wins, 0, presets, false) != on) return fail("learn_enablement");
+            }
+            UiViewState vs{};
+            vs.page = UiPage::Advanced;
+            vs.advTab = AdvancedSubTab::EdgeDimming;
+            r.BuildLayout(960.0f, 760.0f, 0.0f, u, wins, 0, presets, 0, vs, false);
+            for (const auto& it : r.Items()) {
+                if (it.id != UiControlId::None && it.enabled != ControlStudio::IsControlEnabledFresh(it.id, u, wins, 0, presets, false)) return fail("learn_parity");
+            }
+        }
+        UiStatusSnapshot now{};
+        now.settings.uiMaskFile = LeafOf(L"mask a.png");
+        now.maskUsable = true;
+        now.maskContentId = 4;
+        now.learn.state = S::Review;
+        now.learn.session = 7;
+        now.learn.included = 3;
+        now.learn.draft = draft;
+        const ControlStudio::MaskIntent pressed = ControlStudio::MaskIntentOf(now);
+        UiStatusSnapshot newer = now, moved = now, other = now;
+        newer.learn.session = 8;
+        moved.learn.state = S::Failed;
+        other.learn.included = 1;
+        for (const UiControlId id : { UiControlId::BtnLearnHud, UiControlId::BtnLearnAdd, UiControlId::BtnLearnCancel, UiControlId::LearnRegionMap,
+                                      UiControlId::BtnLearnSave, UiControlId::BtnLearnRetry }) {
+            if (!ControlStudio::MaskIntentHolds(id, pressed, now) || ControlStudio::MaskIntentHolds(id, pressed, newer) ||
+                ControlStudio::MaskIntentHolds(id, pressed, moved) ||
+                ControlStudio::MaskIntentHolds(id, pressed, other) != (id != UiControlId::BtnLearnSave)) return fail("learn_stale_gesture");
+        }
+        UiStatusSnapshot image = now;
+        image.maskContentId = 5; // Add to Mask is about the very mask that was shown
+        if (ControlStudio::MaskIntentHolds(UiControlId::BtnLearnAdd, pressed, image)) return fail("learn_stale_add");
+        image = now;
+        image.settings.invertMask = true;
+        if (ControlStudio::MaskIntentHolds(UiControlId::BtnLearnAdd, pressed, image)) return fail("learn_stale_add_invert");
+        UiStatusSnapshot idle = now;
+        idle.learn.state = S::Idle;
+        for (const UiControlId id : { UiControlId::BtnMaskPrev, UiControlId::BtnMaskNext, UiControlId::ChkInvertMask, UiControlId::ChkMaskOverlay }) {
+            if (!ControlStudio::MaskIntentHolds(id, ControlStudio::MaskIntentOf(idle), idle) ||
+                ControlStudio::MaskIntentHolds(id, ControlStudio::MaskIntentOf(idle), now)) return fail("learn_busy_mask_gesture");
+        }
+        now.learn.state = S::Recording;
+        const ControlStudio::MaskIntent early = ControlStudio::MaskIntentOf(now);
+        now.learn.state = S::Processing;
+        if (!ControlStudio::MaskIntentHolds(UiControlId::BtnLearnCancel, early, now)) return fail("learn_cancel_progress");
+        now.learn.saving = true;
+        if (ControlStudio::MaskIntentHolds(UiControlId::BtnLearnCancel, early, now)) return fail("learn_cancel_saving");
+        std::wstring helpTitle, helpBody;
+        UiRenderer::ResolveHelp(UiControlId::BtnLearnCancel, false, now, PeakReadout{}, helpTitle, helpBody);
+        if (helpBody != L"Saving the mask now. Wait a moment for it to finish.") return fail("learn_saving_help");
+        now.learn.saving = false;
+        now.learn.state = S::Review;
+        if (ControlStudio::MaskIntentHolds(UiControlId::BtnLearnCancel, early, now)) return fail("learn_cancel_unseen_result");
+        HostCommand c{};
+        if (!ControlStudio::LearnCommandForClick(UiControlId::LearnRegionMap, now, 1, c) || c.type != HostCommandType::ToggleLearnRegion ||
+            c.learnRegion != 1 || c.learnSession != 7 || ControlStudio::LearnCommandForClick(UiControlId::LearnRegionMap, now, 2, c) ||
+            ControlStudio::LearnCommandForClick(UiControlId::LearnRegionMap, now, -1, c) ||
+            !ControlStudio::LearnCommandForClick(UiControlId::BtnLearnSave, now, -1, c) || c.type != HostCommandType::SaveLearnHud || c.learnIncluded != 3 ||
+            !ControlStudio::LearnCommandForClick(UiControlId::BtnLearnAdd, now, -1, c) || c.type != HostCommandType::StartLearnHud || !c.flag ||
+            !(c.expectedMaskLeaf == now.settings.uiMaskFile) || c.expectedMaskContentId != 4 || c.expectedMaskInvert || c.learnSession != 7 ||
+            !ControlStudio::LearnCommandForClick(UiControlId::BtnLearnHud, now, -1, c) || c.flag ||
+            ControlStudio::LearnCommandForClick(UiControlId::BtnMaskPrev, now, -1, c)) return fail("learn_commands");
     }
 
     // Percentages are display only, and a Shift step stays visible.
@@ -5194,6 +5447,9 @@ struct MaskHookGuard {
         MaskTestHooks::afterFileRead.store(nullptr);
         MaskTestHooks::changeTimeAfterRead.store(0);
         MaskTestHooks::workerBarrier.store(nullptr);
+        MaskTestHooks::failSaveFlush.store(0);
+        MaskTestHooks::failSaveDispose.store(0);
+        MaskTestHooks::beforeSaveRename.store(nullptr);
     }
 };
 
@@ -6782,6 +7038,906 @@ void TestMaskPresetV4(TestTracker& tt) {
     tt.Check("ui_mask_preset_v4", ok, ok ? 1.0 : 0.0, 1.0, why, mj);
 }
 
+// ---------------------------------------------------------------------------------------------
+// Learn HUD
+// ---------------------------------------------------------------------------------------------
+// A quarter-size game picture with a known HUD: a button bar with changing icons, a health bar that moves,
+// a see-through chat box, a list of letters without a box, and a figure that is locked to the screen.
+struct LearnScene {
+    uint32_t w = 0, h = 0;
+    std::vector<uint8_t> world;    // larger than the picture
+    uint32_t ww = 0, wh = 0;
+    std::vector<uint8_t> bar, chat, text, changing, figure, nearHud; // ground truth, one byte per cell
+    std::vector<uint8_t> glyphs;
+    struct Box { uint32_t x0, y0, x1, y1; };
+    Box barBox{}, healthBox{}, chatBox{}, textBox{}, figureBox{};
+
+    static uint32_t Hash(uint32_t x, uint32_t y, uint32_t seed) {
+        uint32_t n = x * 374761393u + y * 668265263u + seed * 2246822519u;
+        n = (n ^ (n >> 13)) * 1274126177u;
+        return n ^ (n >> 16);
+    }
+    LearnScene(uint32_t width, uint32_t height, uint32_t seed) : w(width), h(height) {
+        ww = w * 2;
+        wh = h * 2;
+        world.resize(static_cast<size_t>(ww) * wh);
+        // Smooth noise at four sizes, then buildings with long straight edges and a bright sky.
+        for (uint32_t y = 0; y < wh; ++y) {
+            for (uint32_t x = 0; x < ww; ++x) {
+                float v = 0.0f, weight = 0.5f;
+                for (uint32_t cell = 64; cell >= 8; cell /= 2, weight *= 0.6f) {
+                    const uint32_t cx = x / cell, cy = y / cell;
+                    const float fx = static_cast<float>(x % cell) / static_cast<float>(cell), fy = static_cast<float>(y % cell) / static_cast<float>(cell);
+                    auto at = [&](uint32_t i, uint32_t j) { return static_cast<float>(Hash(i, j, seed + cell) & 255u); };
+                    const float top = at(cx, cy) + (at(cx + 1, cy) - at(cx, cy)) * fx, low = at(cx, cy + 1) + (at(cx + 1, cy + 1) - at(cx, cy + 1)) * fx;
+                    v += weight * (top + (low - top) * fy);
+                }
+                world[static_cast<size_t>(y) * ww + x] = static_cast<uint8_t>(std::clamp(v * 0.9f, 0.0f, 255.0f));
+            }
+        }
+        // A horizon: much brighter above, with the same step everywhere along it.
+        for (size_t i = 0; i < world.size(); ++i) {
+            world[i] = static_cast<uint8_t>(i < world.size() / 2 ? 150 + world[i] * 2 / 5 : world[i] / 3);
+        }
+        for (uint32_t i = 0; i < 60; ++i) {
+            const uint32_t bw = w / 24 + Hash(i, 1, seed) % (w / 8), bh = h / 24 + Hash(i, 2, seed) % (h / 5);
+            const uint32_t x0 = Hash(i, 3, seed) % (ww - bw), y0 = Hash(i, 4, seed) % (wh - bh), v = Hash(i, 5, seed) % 256u;
+            for (uint32_t y = y0; y < y0 + bh; ++y) std::memset(world.data() + static_cast<size_t>(y) * ww + x0, static_cast<int>(v), bw);
+        }
+        auto box = [&](double x0, double y0, double x1, double y1) {
+            return Box{ static_cast<uint32_t>(x0 * w), static_cast<uint32_t>(y0 * h), static_cast<uint32_t>(x1 * w), static_cast<uint32_t>(y1 * h) };
+        };
+        barBox = box(0.36, 0.89, 0.64, 0.965);
+        healthBox = box(0.03, 0.04, 0.21, 0.075);
+        chatBox = box(0.015, 0.74, 0.23, 0.90);
+        textBox = box(0.82, 0.24, 0.96, 0.34);
+        figureBox = box(0.45, 0.48, 0.55, 0.72);
+        const size_t n = static_cast<size_t>(w) * h;
+        for (auto* p : { &bar, &chat, &text, &changing, &figure, &nearHud, &glyphs }) p->assign(n, 0);
+        auto mark = [&](std::vector<uint8_t>& p, const Box& b, uint32_t grow = 0) {
+            for (uint32_t y = b.y0 - std::min(grow, b.y0); y < std::min(h, b.y1 + grow); ++y) {
+                for (uint32_t x = b.x0 - std::min(grow, b.x0); x < std::min(w, b.x1 + grow); ++x) p[static_cast<size_t>(y) * w + x] = 1;
+            }
+        };
+        mark(bar, barBox);
+        mark(bar, healthBox);
+        mark(chat, chatBox);
+        mark(figure, figureBox);
+        for (const Box& b : { barBox, healthBox, chatBox, textBox, figureBox }) mark(nearHud, b, 6);
+        // Letters three cells wide: two or three strokes each.
+        for (uint32_t y = textBox.y0; y < textBox.y1; ++y) {
+            for (uint32_t x = textBox.x0; x < textBox.x1; ++x) {
+                const uint32_t gx = (x - textBox.x0) / 4, gy = (y - textBox.y0) / 9, px = (x - textBox.x0) % 4, py = (y - textBox.y0) % 9;
+                const bool stroke = py < 6 && (px == 0 || (px < 3 && (py == (Hash(gx, gy, 9) % 3) * 2)));
+                if (stroke && Hash(gx, gy, 7) % 6 != 0) glyphs[static_cast<size_t>(y) * w + x] = text[static_cast<size_t>(y) * w + x] = 1;
+            }
+        }
+    }
+    void Put(std::vector<uint8_t>& p, uint32_t x, uint32_t y, uint32_t v) const { p[static_cast<size_t>(y) * w + x] = static_cast<uint8_t>(v); }
+    // `ox`, `oy`: where the camera looks, in cells. `tick` drives everything in the HUD that moves.
+    LearnFrame Draw(int ox, int oy, uint32_t tick, double light = 1.0, bool hud = true) {
+        LearnFrame f;
+        f.w = w;
+        f.h = h;
+        f.mean.resize(static_cast<size_t>(w) * h);
+        const auto x0 = static_cast<uint32_t>(std::clamp(ox + static_cast<int>(w / 2), 0, static_cast<int>(ww - w)));
+        const auto y0 = static_cast<uint32_t>(std::clamp(oy + static_cast<int>(h / 2), 0, static_cast<int>(wh - h)));
+        for (uint32_t y = 0; y < h; ++y) {
+            const uint8_t* s = world.data() + static_cast<size_t>(y0 + y) * ww + x0;
+            uint8_t* d = f.mean.data() + static_cast<size_t>(y) * w;
+            for (uint32_t x = 0; x < w; ++x) d[x] = static_cast<uint8_t>(std::min(255.0, s[x] * light));
+        }
+        f.contrast.assign(f.mean.size(), 0);
+        if (hud) DrawHud(f, tick);
+        return f;
+    }
+    // Nothing but a bright sky over dark ground, both with a fine pattern, `dx` and `dy` cells away from the start.
+    LearnFrame DrawHorizon(int dx, int dy, uint32_t tick, bool hud) const {
+        LearnFrame f;
+        f.w = w;
+        f.h = h;
+        f.mean.resize(static_cast<size_t>(w) * h);
+        f.contrast.assign(f.mean.size(), 10);
+        for (uint32_t y = 0; y < h; ++y) {
+            const int wy = static_cast<int>(y) - dy;
+            for (uint32_t x = 0; x < w; ++x) {
+                Put(f.mean, x, y, (wy < static_cast<int>(h / 2) ? 225u : 12u) + Hash((x + 300000u + dx) / 3, (wy + 300000u) / 3, 77) % 18u);
+            }
+        }
+        if (hud) DrawHud(f, tick);
+        return f;
+    }
+    void DrawHud(LearnFrame& f, uint32_t tick) const {
+        auto fill = [&](const Box& b, auto&& value) {
+            for (uint32_t y = b.y0; y < b.y1; ++y) for (uint32_t x = b.x0; x < b.x1; ++x) {
+                const int v = value(x - b.x0, y - b.y0, b.x1 - b.x0, b.y1 - b.y0, f.mean[static_cast<size_t>(y) * w + x]);
+                Put(f.mean, x, y, static_cast<uint32_t>(std::clamp(v, 0, 255)));
+            }
+        };
+        fill(barBox, [&](uint32_t x, uint32_t y, uint32_t, uint32_t bh, int) { // buttons: fixed rims, contents that change
+            const uint32_t i = x / bh, px = x % bh;
+            if (px < 2 || y < 2 || y + 2 >= bh || px + 2 >= bh) return 230;
+            return static_cast<int>(Hash(i, tick / 4, 3) % 200u) + ((px + y + tick) % 7 == 0 ? 55 : 0);
+        });
+        fill(healthBox, [&](uint32_t x, uint32_t y, uint32_t bw, uint32_t bh, int) {
+            if (x < 2 || y < 2 || x + 2 >= bw || y + 2 >= bh) return 15;
+            return x < bw * (50u + tick % 45u) / 100u ? 235 : 40;
+        });
+        fill(chatBox, [&](uint32_t x, uint32_t y, uint32_t, uint32_t, int under) { // black glass, 40% opaque
+            const bool letter = y % 11 > 3 && y % 11 < 8 && x > 5 && Hash(x / 2, y / 11 + tick / 20, 5) % 3 == 0;
+            return letter ? 225 : static_cast<int>(under * 0.6);
+        });
+        for (size_t i = 0; i < glyphs.size(); ++i) if (glyphs[i]) f.mean[i] = 245;
+        fill(figureBox, [&](uint32_t x, uint32_t y, uint32_t, uint32_t, int) { return static_cast<int>(Hash(x / 5, y / 5, 11) % 180u); });
+        for (size_t i = 0; i < glyphs.size(); ++i) if (glyphs[i]) f.contrast[i] = 200;
+    }
+};
+
+struct LearnRun {
+    LearnFailure failure = LearnFailure::None;
+    LearnDraft draft;
+    LearnProgress progress{};
+    uint32_t frames = 0;
+    bool counted = true; // one verdict per picture, all the way
+};
+bool LearnCountsAddUp(const LearnProgress& p) {
+    return p.seen == p.first + p.accepted + p.tooSimilar + p.noDetail + p.notCamera + p.wrongSize;
+}
+// Feeds pictures until the learner has enough or there are no more.
+LearnRun FeedLearner(uint32_t srcW, uint32_t srcH, uint32_t most, const std::function<LearnFrame(uint32_t i)>& shot) {
+    LearnRun r;
+    HudLearner learner;
+    learner.Reset(srcW, srcH);
+    for (uint32_t i = 0; i < most && !r.progress.ready; ++i, ++r.frames) {
+        learner.Add(shot(i));
+        r.progress = learner.Progress();
+        r.counted = r.counted && r.progress.seen == i + 1 && LearnCountsAddUp(r.progress);
+    }
+    r.failure = learner.Finish(r.draft);
+    return r;
+}
+// The same at fifteen pictures a second for at most `seconds`.
+LearnRun RunLearner(LearnScene& s, double seconds, const std::function<LearnFrame(LearnScene&, double t, uint32_t i)>& shot) {
+    return FeedLearner(s.w * 4, s.h * 4, static_cast<uint32_t>(seconds * 15.0), [&](uint32_t i) { return shot(s, i / 15.0, i); });
+}
+
+// A 3D world: near ground moves several times as fast as far walls, and a large opaque HUD covers up to a third
+// of it. Either three layers at different depths, or the inside of a room seen by a camera that orbits a figure.
+struct LearnOrbit {
+    const char* name = "";
+    bool room = false;
+    double speed = 0.0;   // turn per picture as a share of the width; 0: anything from 8% to 30%, back and forth
+    double hud = 0.0;     // size of the HUD: 0.96, 1.10 or 1.28
+    double depth = 1.0;   // layers: near speed over far speed
+    double pitch = 0.0;   // degrees up and down
+    double sky = 0.0;     // share of the height that is one flat color
+    double repeat = 0.0;  // share of the texture that repeats every 48 cells
+    uint32_t most = 87;   // pictures it may take
+    uint32_t w = 960, h = 540;
+    double phase = 0.0;   // where in its up and down movement it starts
+    uint32_t dropped = 0; // the picture with this number never arrives; 0 = none
+    bool turning = true;
+};
+class LearnOrbitWorld {
+public:
+    LearnOrbitWorld() : noise_(kSize * kSize), stone_(kSize * kSize) {
+        for (const uint32_t cell : { 64u, 24u, 8u }) {
+            const uint32_t n = kSize / cell + 2;
+            std::vector<float> at(static_cast<size_t>(n) * n);
+            for (uint32_t y = 0; y < n; ++y) for (uint32_t x = 0; x < n; ++x) at[y * n + x] = static_cast<float>(LearnScene::Hash(x, y, cell) % 181u);
+            for (uint32_t y = 0; y < kSize; ++y) {
+                const float* a = at.data() + static_cast<size_t>(y / cell) * n;
+                const float fy = static_cast<float>(y % cell) / static_cast<float>(cell);
+                for (uint32_t x = 0; x < kSize; ++x) {
+                    const uint32_t c = x / cell;
+                    const float fx = static_cast<float>(x % cell) / static_cast<float>(cell);
+                    const float top = a[c] + (a[c + 1] - a[c]) * fx, low = a[n + c] + (a[n + c + 1] - a[n + c]) * fx;
+                    noise_[static_cast<size_t>(y) * kSize + x] += (top + (low - top) * fy) / 3.0f;
+                }
+            }
+        }
+        for (uint32_t y = 0; y < kSize; ++y) {
+            for (uint32_t x = 0; x < kSize; ++x) {
+                const size_t i = static_cast<size_t>(y) * kSize + x;
+                noise_[i] += static_cast<float>(25u + LearnScene::Hash(x / 3, y / 3, 44) % 25u);
+                const bool mortar = (x + 24 * ((y / 24) % 2)) % 48 < 4 || y % 24 < 4;
+                stone_[i] = static_cast<uint8_t>(45u + LearnScene::Hash(x % 48, y % 48, 2) % 26u + (mortar ? 0u : 85u));
+            }
+        }
+    }
+    std::vector<uint8_t> Texture(double repeat) const {
+        std::vector<uint8_t> out(noise_.size());
+        for (size_t i = 0; i < out.size(); ++i) out[i] = static_cast<uint8_t>(noise_[i] * (1.0 - repeat) + stone_[i] * repeat);
+        return out;
+    }
+    static constexpr uint32_t kSize = 2048;
+
+private:
+    std::vector<float> noise_;
+    std::vector<uint8_t> stone_;
+};
+class LearnOrbitView {
+public:
+    enum Kind : uint8_t { World, Hud, Figure, Sky };
+    std::vector<uint8_t> kind; // per cell
+
+    LearnOrbitView(const LearnOrbitWorld& world, const LearnOrbit& o) : o_(o), texture_(world.Texture(o.repeat)) {
+        const double q = o.hud;
+        kind.assign(static_cast<size_t>(o.w) * o.h, World);
+        front_.assign(kind.size(), 0);
+        for (uint32_t y = 0; y < o.h; ++y) {
+            for (uint32_t x = 0; x < o.w; ++x) {
+                const double a = static_cast<double>(x) / o.w, b = static_cast<double>(y) / o.h;
+                const size_t i = static_cast<size_t>(y) * o.w + x;
+                if ((a < 0.18 * q && b > 0.54) || (a > 1.0 - 0.14 * q && b < 0.92) || (a > 0.24 && a < 0.76 && b > 1.0 - 0.10 * q) ||
+                    (a > 0.27 && a < 0.41 && b > 0.42 && b < 0.42 + 0.07 * q)) {
+                    kind[i] = Hud;
+                    front_[i] = static_cast<uint8_t>(x % 22 < 2 || y % 18 < 2 ? 235u : 20u + LearnScene::Hash(x / 6, y / 6, 7) % 145u);
+                } else if (std::pow((a - 0.5) / 0.057, 2.0) + std::pow((b - 0.59) / 0.14, 2.0) < 1.0) {
+                    kind[i] = Figure;
+                    front_[i] = static_cast<uint8_t>(30u + LearnScene::Hash(x / 5, y / 5, 34) % 184u);
+                } else if (b < o.sky) {
+                    kind[i] = Sky;
+                    front_[i] = 200;
+                }
+            }
+        }
+        const double focus = 0.60 * o.w;
+        for (uint32_t x = 0; x < o.w; ++x) column_.push_back(static_cast<int>(focus * std::atan((static_cast<double>(x) / o.w - 0.5) / 0.60)));
+        for (uint32_t y = 0; y < o.h; ++y) row_.push_back(static_cast<int>(focus * std::atan((static_cast<double>(y) / o.h - 0.5) * o.h / focus)));
+    }
+    double HudShare() const { return static_cast<double>(std::count(kind.begin(), kind.end(), static_cast<uint8_t>(Hud))) / static_cast<double>(kind.size()); }
+    // Pictures in order, from tick 0.
+    LearnFrame Next() {
+        do {
+            const double speed = o_.speed > 0.0 ? o_.speed : 0.30 * ((19.0 + 11.0 * std::sin(0.21 * tick_)) / 30.0);
+            if (o_.turning) turned_ += o_.w * speed;
+        } while (++tick_ == o_.dropped + 1 && o_.dropped != 0);
+        const double p = o_.pitch * 3.14159265358979323846 / 180.0 * std::sin(0.12 * (tick_ - 1) + o_.phase);
+        LearnFrame f;
+        f.w = o_.w;
+        f.h = o_.h;
+        f.mean = front_;
+        f.contrast.assign(f.mean.size(), 10);
+        if (o_.room) DrawRoom(f, p);
+        else DrawLayers(f, p);
+        return f;
+    }
+
+private:
+    uint8_t At(int x, int y) const {
+        constexpr int mask = static_cast<int>(LearnOrbitWorld::kSize) - 1;
+        return texture_[static_cast<size_t>(y & mask) * LearnOrbitWorld::kSize + (x & mask)];
+    }
+    void DrawLayers(LearnFrame& f, double p) const {
+        const int lift = static_cast<int>(std::lround(0.60 * o_.w * std::tan(p)));
+        for (uint32_t y = 0; y < o_.h; ++y) {
+            const int wy = row_[y] + lift;
+            const double k = wy < -0.12 * o_.h ? 1.0 / o_.depth : wy < 0.16 * o_.h ? 1.0 / std::sqrt(o_.depth) : 1.0;
+            const int shift = static_cast<int>(std::llround(turned_ * k) % LearnOrbitWorld::kSize) + 1200;
+            for (uint32_t x = 0; x < o_.w; ++x) {
+                const size_t i = static_cast<size_t>(y) * o_.w + x;
+                if (kind[i] == World) f.mean[i] = At(column_[x] + shift, wy + 1200);
+            }
+        }
+    }
+    void DrawRoom(LearnFrame& f, double p) const { // walls 12 away, floor 5 below and ceiling 15 above what it looks at
+        const double focus = 0.60 * o_.w, yaw = turned_ / focus;
+        const double sy = std::sin(yaw), cy = std::cos(yaw), sp = std::sin(p), cp = std::cos(p);
+        const double fx = sy * cp, fy = sp, fz = cy * cp, ex = cy, ez = -sy, gx = -sy * sp, gy = cp, gz = -cy * sp;
+        const double ox = -3.0 * fx, oy = -3.0 * fy, oz = -3.0 * fz;
+        for (uint32_t y = 0; y < o_.h; ++y) {
+            const double up = (o_.h / 2.0 - y) / focus;
+            const double rx = fx + gx * up, ry = fy + gy * up, rz = fz + gz * up;
+            const double level = ry > 0.0 ? (15.0 - oy) / ry : ry < 0.0 ? (-5.0 - oy) / ry : 1e9;
+            for (uint32_t x = 0; x < o_.w; ++x) {
+                const size_t i = static_cast<size_t>(y) * o_.w + x;
+                if (kind[i] != World) continue;
+                const double side = (x - o_.w / 2.0) / focus, dx = rx + ex * side, dz = rz + ez * side;
+                const double tx = dx != 0.0 ? ((dx > 0.0 ? 12.0 : -12.0) - ox) / dx : 1e9, tz = dz != 0.0 ? ((dz > 0.0 ? 12.0 : -12.0) - oz) / dz : 1e9;
+                const double t = std::min({ tx, tz, level }), hx = ox + dx * t, hy = oy + ry * t, hz = oz + dz * t;
+                if (t == level && ry > 0.0) {
+                    f.mean[i] = 200;
+                    continue;
+                }
+                const double u = t == tx ? hz : hx, v = t == level ? hz : hy;
+                f.mean[i] = At(static_cast<int>(60.0 * u + 3000.0), static_cast<int>(60.0 * v + 3000.0));
+            }
+        }
+    }
+    LearnOrbit o_;
+    std::vector<uint8_t> texture_, front_;
+    std::vector<int> column_, row_;
+    double turned_ = 0.0;
+    uint32_t tick_ = 0;
+};
+
+struct LearnOrbitResult {
+    LearnRun run;
+    double hudShare = 0.0, recall = 0.0, wrong = 1.0;
+};
+LearnOrbitResult RunLearnOrbit(const LearnOrbitWorld& world, const LearnOrbit& o) {
+    LearnOrbitResult r;
+    LearnOrbitView view(world, o);
+    r.hudShare = view.HudShare();
+    r.run = FeedLearner(o.w * 4, o.h * 4, o.most, [&view](uint32_t) { return view.Next(); });
+    if (!r.run.draft) return r;
+    size_t hud = 0, hit = 0, open = 0, wrong = 0;
+    for (size_t i = 0; i < view.kind.size(); ++i) {
+        const bool on = r.run.draft->labels[i] != 0;
+        hud += view.kind[i] == LearnOrbitView::Hud ? 1 : 0;
+        hit += view.kind[i] == LearnOrbitView::Hud && on ? 1 : 0;
+        open += view.kind[i] == LearnOrbitView::World ? 1 : 0;
+        wrong += view.kind[i] == LearnOrbitView::World && on ? 1 : 0;
+    }
+    r.recall = static_cast<double>(hit) / static_cast<double>(hud);
+    r.wrong = static_cast<double>(wrong) / static_cast<double>(open);
+    return r;
+}
+
+const std::vector<LearnOrbit>& LearnOrbits() {
+    static const std::vector<LearnOrbit> all = {
+        { "orbit_layers_18_percent", false, 0.0, 0.96, 3.0, 15.0, 0.21, 0.53 }, // stopped at 18% with the single shift
+        { "orbit_still_hud_veto", false, 0.15, 1.28, 4.0, 15.0, 0.18, 0.18 },   // no picture at all passed the median
+        { "orbit_layers_6x", false, 0.0, 1.28, 6.0, 30.0, 0.18, 0.36 },
+        { "orbit_layers_moderate", false, 0.035, 0.96, 4.0, 15.0, 0.0, 0.18 },
+        { "orbit_room_slow_hud30_15", true, 0.035, 1.10, 1.0, 15.0, 0.0, 0.18 },
+        { "orbit_room_slow_hud30_30", true, 0.035, 1.10, 1.0, 30.0, 0.0, 0.18 },
+        { "orbit_room_slow_hud35_15", true, 0.035, 1.28, 1.0, 15.0, 0.0, 0.18 },
+        { "orbit_room_slow_hud35_30", true, 0.035, 1.28, 1.0, 30.0, 0.0, 0.18 },
+        { "orbit_room_fast_hud30_15", true, 0.30, 1.10, 1.0, 15.0, 0.0, 0.18 },
+        { "orbit_room_fast_hud30_30", true, 0.30, 1.10, 1.0, 30.0, 0.0, 0.18 },
+        { "orbit_room_fast_hud35_15", true, 0.30, 1.28, 1.0, 15.0, 0.0, 0.18 },
+        { "orbit_room_fast_hud35_30", true, 0.30, 1.28, 1.0, 30.0, 0.0, 0.18 },
+        { "orbit_room_mixed_hud35_30", true, 0.0, 1.28, 1.0, 30.0, 0.0, 0.18 },
+        { "orbit_layers_crawl", false, 0.003, 0.96, 4.0, 1.0, 0.0, 0.18, 180 }, // needs the older thumbnail
+        // The same kind of picture with another window, another start and a picture that got lost.
+        { "orbit_layers_lost_picture", false, 0.0, 0.96, 3.0, 15.0, 0.21, 0.53, 95, 960, 540, 1.3, 25 },
+        { "orbit_room_wide_hd", true, 0.15, 1.10, 1.0, 15.0, 0.0, 0.18, 87, 640, 270, 0.7, 11 },
+    };
+    return all;
+}
+
+// 3D camera movement, a few at a time. Each one has a name of its own if it fails.
+void CheckLearnOrbits(std::string& why) {
+    const LearnOrbitWorld world;
+    std::vector<LearnOrbit> jobs = LearnOrbits();
+    LearnOrbit yaw{ "orbit_yaw_only", true, 0.15, 1.10, 1.0, 0.0, 0.0, 0.18, 95 }, pitch{ "orbit_pitch_only", true, 0.15, 1.10, 1.0, 15.0, 0.0, 0.18, 95 };
+    pitch.turning = false;
+    jobs.push_back(yaw);
+    jobs.push_back(pitch);
+    std::vector<LearnOrbitResult> results(jobs.size());
+    std::atomic<size_t> next{0};
+    std::atomic<bool> lost{false};
+    {
+        std::vector<std::jthread> threads;
+        for (uint32_t i = 0; i < std::clamp(std::thread::hardware_concurrency() / 2, 1u, 6u); ++i) {
+            threads.emplace_back([&] {
+                try {
+                    for (size_t at; (at = next.fetch_add(1)) < jobs.size();) results[at] = RunLearnOrbit(world, jobs[at]);
+                } catch (...) {
+                    lost.store(true);
+                }
+            });
+        }
+    }
+    if (lost.load() && why.empty()) why = "orbit_no_memory";
+    for (size_t i = 0; i < jobs.size(); ++i) {
+        const LearnOrbitResult& r = results[i];
+        const LearnProgress& p = r.run.progress;
+        bool ok = r.run.counted;
+        if (i < jobs.size() - 2) {
+            const double share = jobs[i].hud < 1.0 ? 0.2617 : jobs[i].hud < 1.2 ? 0.3000 : 0.3502;
+            ok = ok && p.ready && p.movedX && p.movedY && p.accepted >= kLearnTargetSamples && r.run.frames <= jobs[i].most &&
+                 r.run.failure == LearnFailure::None && r.run.draft && r.recall >= 0.90 && r.wrong <= 0.03 && std::abs(r.hudShare - share) < 0.004;
+        } else {
+            ok = ok && !p.ready && !r.run.draft && p.accepted >= kLearnMinSamples &&
+                 r.run.failure == (jobs[i].turning ? LearnFailure::SidewaysOnly : LearnFailure::VerticalOnly);
+        }
+        if (ok || !why.empty()) continue;
+        char line[256]{};
+        std::snprintf(line, sizeof(line), "%s frames=%u accepted=%u similar=%u plain=%u lost=%u x=%d y=%d failure=%u hud=%.4f recall=%.4f wrong=%.4f",
+                      jobs[i].name, r.run.frames, p.accepted, p.tooSimilar, p.noDetail, p.notCamera, p.movedX, p.movedY,
+                      static_cast<unsigned>(r.run.failure), r.hudShare, r.recall, r.wrong);
+        why = line;
+    }
+}
+
+// The matcher on its own and everything that must not upset the learner.
+void CheckLearnMatcher(std::string& why) {
+    auto need = [&why](bool cond, const char* what) {
+        if (!cond && why.empty()) why = what;
+        return cond;
+    };
+    using Thumb = std::vector<uint8_t>;
+    auto noise = [](int w, int h, uint32_t seed, int dx = 0, int dy = 0) {
+        Thumb t(static_cast<size_t>(w) * h);
+        for (int y = 0; y < h; ++y) for (int x = 0; x < w; ++x) {
+            t[static_cast<size_t>(y * w + x)] = static_cast<uint8_t>(20u + LearnScene::Hash(static_cast<uint32_t>(x + dx + 900) / 3, static_cast<uint32_t>(y + dy + 900) / 3, seed) % 210u);
+        }
+        return t;
+    };
+    // SSE2 and plain C++ give the same bits, for random patches and the largest possible sums...
+    LearnMatchScratch fast, plain;
+    bool same = true;
+    for (uint32_t i = 0; i < 400; ++i) {
+        Thumb a = noise(21, 9, i), b = noise(21, 9, i + 1000);
+        if (i % 50 == 0) std::fill(a.begin(), a.end(), static_cast<uint8_t>(255));
+        if (i % 100 == 0) std::fill(b.begin(), b.end(), static_cast<uint8_t>(255));
+        const size_t off = i % 14;
+        same = same && LearnDot64(a.data() + off, b.data() + 13 - off, 21) == LearnDot64Scalar(a.data() + off, b.data() + 13 - off, 21);
+    }
+    need(same && LearnDot64(Thumb(64, 255).data(), Thumb(64, 255).data(), 8) == 64 * 255 * 255, "dot_parity");
+    // ...and for whole thumbnails that fade step by step from a clean shift into something else, through every limit.
+    uint32_t won = 0, refused = 0, stills = 0, moving = 0;
+    for (const auto& [w, h] : { std::pair{ 160, 90 }, { 224, 128 }, { 157, 157 }, { 33, 25 }, { 32, 24 }, { 97, 41 } }) {
+        for (uint32_t step = 0; step <= 32; ++step) {
+            const int dx = step % 3 == 0 ? 0 : 5, dy = step % 3 == 0 ? 0 : 2;
+            const Thumb ref = noise(w, h, 3), moved = noise(w, h, 3, dx, dy), other = noise(w, h, 77);
+            Thumb now(ref.size());
+            for (size_t i = 0; i < now.size(); ++i) now[i] = static_cast<uint8_t>((moved[i] * (32u - step) + other[i] * step) / 32u);
+            for (const int reach : { INT_MAX, 6 }) {
+                const LearnMatch a = MatchLearnThumbs(now, ref, w, h, reach, fast), b = MatchLearnThumbs(now, ref, w, h, reach, plain, true);
+                same = same && a == b && fast.scores == plain.scores;
+                (a.ok ? won : refused) += 1;
+                stills += a.still > 0 && a.still < a.usable ? 1 : 0;
+                moving += a.voters > 0 && a.voters < a.usable ? 1 : 0;
+                if (step == 1 && w > 33) need(a.ok && a.dx == -5 && a.dy == -2, "match_shift"); // the smallest have twelve patches: just enough
+                if (step == 32) need(!a.ok, "match_unrelated");
+            }
+        }
+    }
+    need(same && won > 20 && refused > 20 && stills > 0 && moving > 0, "match_parity");
+    // Exactly repeating scenery fits in many places, so it does not say where it went.
+    Thumb tiles(160 * 90), shifted(160 * 90);
+    for (uint32_t y = 0; y < 90; ++y) for (uint32_t x = 0; x < 160; ++x) {
+        tiles[y * 160 + x] = static_cast<uint8_t>(LearnScene::Hash(x % 12, y % 12, 8) % 200u);
+        shifted[y * 160 + x] = static_cast<uint8_t>(LearnScene::Hash((x + 4) % 12, y % 12, 8) % 200u);
+    }
+    const LearnMatch repeated = MatchLearnThumbs(shifted, tiles, 160, 90, INT_MAX, fast);
+    need(!repeated.ok && repeated.usable == 198 && repeated.voters == 0, "match_repeats");
+    need(MatchLearnThumbs(Thumb(160 * 90, 90), tiles, 160, 90, INT_MAX, fast) == LearnMatch{}, "match_flat");
+    need(!MatchLearnThumbs(tiles, Thumb(160 * 90, 90), 160, 90, INT_MAX, fast).ok, "match_flat_reference");
+    need(MatchLearnThumbs(tiles, Thumb(5), 160, 90, INT_MAX, fast) == LearnMatch{} && MatchLearnThumbs(Thumb(31 * 24), Thumb(31 * 24), 31, 24, INT_MAX, fast) == LearnMatch{} &&
+         MatchLearnThumbs(Thumb(32 * 23), Thumb(32 * 23), 32, 23, INT_MAX, fast) == LearnMatch{} && MatchLearnThumbs({}, {}, 0, 0, INT_MAX, fast) == LearnMatch{}, "match_sizes");
+    need(MatchSmallLearnThumbs(noise(31, 23, 4, 2, 1), noise(31, 23, 4), 31, 23, INT_MAX).ok && MatchSmallLearnThumbs(noise(24, 8, 4, 1, 0), noise(24, 8, 4), 24, 8, INT_MAX).ok &&
+         MatchSmallLearnThumbs(Thumb(7 * 8), Thumb(7 * 8), 7, 8, INT_MAX) == LearnMatch{} && MatchSmallLearnThumbs(Thumb(8 * 7), Thumb(8 * 7), 8, 7, INT_MAX) == LearnMatch{} &&
+         MatchSmallLearnThumbs(Thumb(1), Thumb(1), 1, 1, INT_MAX) == LearnMatch{} && !MatchSmallLearnThumbs(Thumb(64), Thumb(64), 8, 8, INT_MAX).ok, "small_match");
+    for (const auto& [w, h, dx, dy] : { std::array{ 31, 23, 2, 1 }, { 31, 23, -4, 3 }, { 24, 8, 1, 0 }, { 24, 8, -1, 1 }, { 24, 8, 1, -1 }, { 24, 8, -2, -2 } }) {
+        const LearnMatch a = MatchSmallLearnThumbs(noise(w, h, 4, dx, dy), noise(w, h, 4), w, h, INT_MAX);
+        need(a.ok && a.dx == -dx && a.dy == -dy && a.still * 10 < a.usable && a.inliers <= a.voters && a.voters + a.still <= a.usable, "small_match_shift");
+    }
+
+    // Windows of every odd size, in source pixels: nothing is read outside the picture, and nothing breaks.
+    for (const auto& [w, h] : { std::pair{ 1u, 1u }, { 3u, 200u }, { 8u, 8u }, { 31u, 23u }, { 32u, 24u }, { 33u, 31u }, { 96u, 32u }, { 124u, 92u }, { 127u, 96u },
+                               { 128u, 96u }, { 129u, 97u }, { 895u, 509u }, { 200u, 1200u }, { 3000u, 64u } }) {
+        const uint32_t cw = (w + 3) / 4, ch = (h + 3) / 4;
+        const LearnRun r = FeedLearner(w, h, 12, [cw = cw, ch = ch, &noise](uint32_t i) {
+            LearnFrame f;
+            f.w = cw;
+            f.h = ch;
+            f.mean = noise(static_cast<int>(cw), static_cast<int>(ch), 6, static_cast<int>(i), static_cast<int>(i / 2));
+            f.contrast.assign(f.mean.size(), 10);
+            return f;
+        });
+        need(r.counted && r.progress.seen == 12 && r.progress.first == 1 && r.failure != LearnFailure::None && !r.draft, "odd_size");
+        if (w >= 200 && h >= 500) need(r.progress.accepted == 11, "odd_size_followed");
+    }
+    need(FeedLearner(0, 0, 3, [](uint32_t) { return LearnFrame{}; }).progress.wrongSize == 3, "no_size");
+
+    // One learner through everything that can go wrong in a recording.
+    LearnScene s(224, 128, 5);
+    auto shot = [&s](uint32_t i) { return s.DrawHorizon(2 * static_cast<int>(i), static_cast<int>(std::lround(4.0 * std::sin(i * 0.42))), i, true); };
+    auto flat = [](uint8_t v) { LearnFrame f; f.w = 224; f.h = 128; f.mean.assign(224 * 128, v); f.contrast.assign(224 * 128, 0); return f; };
+    using V = LearnVerdict;
+    HudLearner l;
+    l.Reset(895, 509);
+    need(l.Add(shot(0)) == V::First && l.Add(shot(1)) == V::Accepted, "sequence_start");
+    LearnFrame odd = shot(2);
+    odd.w = 225;
+    need(l.Add(std::move(odd)) == V::WrongSize, "wrong_width");
+    odd = shot(2);
+    odd.mean.pop_back();
+    need(l.Add(std::move(odd)) == V::WrongSize, "short_mean");
+    odd = shot(2);
+    odd.contrast.clear();
+    need(l.Add(std::move(odd)) == V::WrongSize && l.Add(LearnFrame{}) == V::WrongSize, "short_contrast");
+    need(l.Add(shot(2)) == V::Accepted, "after_wrong_size"); // they changed nothing
+    need(l.Add(shot(2)) == V::TooSimilar && HudLearnerProbe::SlowAge(l) == 1, "exact_repeat");
+    need(l.Add(LearnFrame{}) == V::WrongSize && HudLearnerProbe::SlowAge(l) == 0, "wrong_size_ends_slow");
+    need(l.Add(shot(2)) == V::TooSimilar && l.Add(flat(90)) == V::NoDetail && HudLearnerProbe::SlowAge(l) == 0 && l.Add(flat(91)) == V::NoDetail, "flat");
+    need(l.Add(shot(3)) == V::NoDetail && l.Add(shot(4)) == V::Accepted, "after_flat");
+    // One jump of the camera costs one pair. Compared with a picture that stays behind, it used to cost eight.
+    need(l.Add(shot(300)) == V::NotCamera, "jump");
+    for (uint32_t i = 301; i < 312; ++i) need(l.Add(shot(i)) == V::Accepted, "after_jump");
+    const LearnProgress p = l.Progress();
+    need(LearnCountsAddUp(p) && p.seen == 26 && p.first == 1 && p.accepted == 14 && p.tooSimilar == 2 && p.noDetail == 3 && p.notCamera == 1 && p.wrongSize == 5, "counts");
+    l.Reset(895, 509);
+    need(l.Progress().seen == 0 && l.StoredSamples() == 0 && HudLearnerProbe::SlowAge(l) == 0 && HudLearnerProbe::Thumb(l).empty() &&
+         HudLearnerProbe::SlowThumb(l).empty() && l.Add(shot(9)) == V::First, "reset");
+
+    // A camera that only turns fills the store; the oldest pictures make room until it also looks up and down.
+    uint32_t i = 10;
+    for (; i < 100; ++i) l.Add(s.DrawHorizon(2 * static_cast<int>(i), 0, i, true));
+    LearnDraft draft;
+    need(l.Progress().accepted > kLearnMaxSamples && l.StoredSamples() == kLearnMaxSamples && !l.Progress().ready && l.Finish(draft) == LearnFailure::SidewaysOnly, "eviction");
+    for (; i < 180 && !l.Progress().ready; ++i) l.Add(shot(i));
+    need(l.Progress().ready && l.StoredSamples() == kLearnMaxSamples && l.Finish(draft) == LearnFailure::None && draft && draft->samples == kLearnMaxSamples, "eviction_recovers");
+    need(l.Finish(draft, [] { return true; }) == LearnFailure::Cancelled && !draft, "cancelled");
+    uint32_t asked = 0;
+    need(l.Finish(draft, [&asked] { return ++asked > 20; }) == LearnFailure::Cancelled && !draft && asked == 21, "cancelled_later");
+
+    // Slow movement: the older thumbnail is really the one from 1 to 3 pictures ago, and it does find something.
+    const LearnOrbitWorld world;
+    LearnOrbitView crawl(world, { "", false, 0.003, 0.96, 4.0, 1.0, 0.0, 0.18, 180 });
+    l.Reset(3840, 2160);
+    std::vector<Thumb> past;
+    uint32_t rescued = 0, oldest = 0;
+    bool honest = true;
+    for (uint32_t k = 0; k < 90; ++k) {
+        const uint32_t before = HudLearnerProbe::SlowAge(l);
+        const V v = l.Add(crawl.Next());
+        const uint32_t age = HudLearnerProbe::SlowAge(l);
+        past.push_back(HudLearnerProbe::Thumb(l));
+        oldest = std::max(oldest, age);
+        rescued += v == V::Accepted && before > 0 ? 1 : 0;
+        honest = honest && age < 4 && (age == 0 || (age <= k && HudLearnerProbe::SlowThumb(l) == past[k - age])) &&
+                 (age == 0 || age == before + 1) && (v != V::Accepted || age == 0);
+    }
+    need(honest && oldest == 2 && rescued >= 30, "slow_thumbnail");
+    l.Reset(3840, 2160); // a picture that stands still: three chances for the older thumbnail, then a newer one
+    const LearnFrame held = crawl.Next();
+    std::string ages;
+    for (uint32_t k = 0; k < 10; ++k) {
+        LearnFrame copy = held;
+        const V v = l.Add(std::move(copy));
+        ages += static_cast<char>('0' + HudLearnerProbe::SlowAge(l));
+        need(v == (k ? V::TooSimilar : V::First), "held_picture");
+    }
+    need(ages == "0123012301", "slow_thumbnail_expires");
+}
+
+// What the numbers of a failed recording turn into.
+// Windows too small for the full matcher, in cells. Every picture of a cut is another place; `b` is the size of its detail.
+void CheckLearnSmallWindows(std::string& why) {
+    auto need = [&why](bool cond, const std::string& what) {
+        if (!cond && why.empty()) why = what;
+        return cond;
+    };
+    auto draw = [](uint32_t w, uint32_t h, bool bar, auto&& world) {
+        LearnFrame f;
+        f.w = w;
+        f.h = h;
+        f.mean.resize(static_cast<size_t>(w) * h);
+        f.contrast.assign(f.mean.size(), 10);
+        for (uint32_t y = 0; y < h; ++y) {
+            for (uint32_t x = 0; x < w; ++x) {
+                const bool hud = bar && x >= 1 && x < 9 && y >= 1 && y < 4, rim = x == 1 || x == 8 || y == 1 || y == 3;
+                f.mean[static_cast<size_t>(y) * w + x] = static_cast<uint8_t>(hud ? (rim ? 12u : 240u) : world(x, y));
+            }
+        }
+        return f;
+    };
+    auto sweep = [](uint32_t i, uint32_t half) { return i % (2 * half) < half ? i % (2 * half) : 2 * half - i % (2 * half); }; // there and back
+    auto moving = [&](uint32_t b, uint32_t i, double light = 1.0) {
+        return draw(24, 8, true, [&, ox = sweep(i, 23), oy = sweep(i, 7)](uint32_t x, uint32_t y) {
+            return static_cast<uint32_t>((25u + LearnScene::Hash((x + ox) / b, (y + oy) / b, 1009) % 206u) * light);
+        });
+    };
+
+    struct Cuts { uint32_t w, h, b; bool bar; LearnRun run; };
+    std::vector<Cuts> cuts;
+    for (const auto& [w, h] : { std::pair{ 24u, 8u }, { 31u, 23u }, { 1u, 1u }, { 8u, 8u }, { 12u, 8u }, { 31u, 24u }, { 32u, 23u }, { 160u, 3u }, { 8u, 90u } }) {
+        for (uint32_t b = 1; b <= 3; ++b) for (const bool bar : { false, true }) cuts.push_back({ w, h, b, bar, {} });
+    }
+    std::atomic<size_t> next{ 0 };
+    std::atomic<bool> threw{ false };
+    {
+        std::vector<std::jthread> threads;
+        for (int t = 0; t < 4; ++t) {
+            threads.emplace_back([&] {
+                try {
+                    for (size_t at; (at = next.fetch_add(1)) < cuts.size();) {
+                        Cuts& c = cuts[at];
+                        c.run = FeedLearner(c.w * 4, c.h * 4, 300, [&](uint32_t i) {
+                            return draw(c.w, c.h, c.bar, [&](uint32_t x, uint32_t y) { return 25u + LearnScene::Hash(x / c.b, y / c.b, 1009 + i) % 206u; });
+                        });
+                    }
+                } catch (...) {
+                    threw = true;
+                }
+            });
+        }
+    }
+    need(!threw, "small_cuts_threw");
+    for (const Cuts& c : cuts) {
+        need(c.run.counted && c.run.frames == 300 && c.run.progress.accepted == 0 && c.run.failure == LearnFailure::NoMotion && !c.run.draft,
+             "small_cuts_" + std::to_string(c.w) + "x" + std::to_string(c.h) + "_b" + std::to_string(c.b) + (c.bar ? "_bar " : " ") + std::to_string(c.run.progress.accepted));
+    }
+
+    for (uint32_t b = 1; b <= 3; ++b) {
+        const std::string name = "_b" + std::to_string(b);
+        const LearnRun r = FeedLearner(96, 32, 300, [&](uint32_t i) { return moving(b, i); });
+        need(r.counted && r.progress.ready && r.frames <= 63 && r.failure == LearnFailure::None && r.draft && r.draft->RegionAt(5.0f / 24.0f, 2.5f / 8.0f, 0.0f) >= 0,
+             "small_shift" + name + " " + std::to_string(r.frames));
+        const LearnRun light = FeedLearner(96, 32, 300, [&](uint32_t i) { return moving(b, 0, 0.35 + 0.1 * (i % 7)); });
+        need(light.counted && light.progress.accepted == 0 && light.failure == LearnFailure::NoMotion && !light.draft, "small_exposure" + name);
+
+        using V = LearnVerdict;
+        HudLearner l;
+        l.Reset(96, 32);
+        need(l.Add(moving(b, 0)) == V::First && l.Add(moving(b, 1)) == V::Accepted, "small_start" + name);
+        LearnFrame wide = moving(b, 2), mean = moving(b, 2), contrast = moving(b, 2);
+        ++wide.w;
+        mean.mean.pop_back();
+        contrast.contrast.clear();
+        need(l.Add(std::move(wide)) == V::WrongSize && l.Add(std::move(mean)) == V::WrongSize && l.Add(std::move(contrast)) == V::WrongSize &&
+             l.Add(LearnFrame{}) == V::WrongSize && l.Add(moving(b, 2)) == V::Accepted, "small_malformed" + name);
+        const LearnProgress p = l.Progress();
+        need(LearnCountsAddUp(p) && p.accepted == 2 && p.wrongSize == 4 && l.StoredSamples() == 2, "small_malformed_counts" + name);
+    }
+}
+
+void CheckLearnAdvice(std::string& why) {
+    auto says = [&why](const char* name, const wchar_t* part, LearnFailure f, const LearnProgress& p, double timedOutSec) {
+        if (std::wcsstr(LearnFailureText(f, p, timedOutSec), part) == nullptr && why.empty()) why = std::string("advice_") + name;
+    };
+    auto counts = [](uint32_t accepted, uint32_t similar, uint32_t plain, uint32_t lost, uint32_t wrong = 0) {
+        LearnProgress p;
+        p.first = 1;
+        p.accepted = accepted; p.tooSimilar = similar; p.noDetail = plain; p.notCamera = lost; p.wrongSize = wrong;
+        p.seen = 1 + accepted + similar + plain + lost + wrong;
+        return p;
+    };
+    constexpr auto none = LearnFailure::NoMotion;
+    says("few_pictures", L"running smoothly", none, counts(10, 30, 30, 29), 20.1);
+    says("none_at_all", L"running smoothly", none, LearnProgress{}, 20.0);
+    says("enough_pictures", L"Not enough camera movement", none, counts(10, 30, 30, 29), 20.0); // 100 in 20 s
+    says("no_timeout", L"Not enough camera movement", none, counts(1, 1, 1, 1), 0.0);
+    says("empty", L"Not enough camera movement", none, LearnProgress{}, 0.0);
+    says("dark", L"brighter", none, counts(20, 10, 60, 10), 6.0);
+    says("dark_below", L"Not enough camera movement", none, counts(20, 11, 59, 10), 6.0);
+    says("dark_wrong_sizes", L"brighter", none, counts(4, 0, 6, 0, 290), 6.0); // those are no evidence of anything
+    says("similar", L"wider sweep", none, counts(20, 60, 10, 10), 6.0);
+    says("lost", L"smoothly and steadily", none, counts(11, 12, 0, 276), 20.0);
+    says("mixed", L"Not enough camera movement", none, counts(0, 34, 33, 33), 6.0);
+    says("few_first", L"running smoothly", none, counts(0, 0, 50, 0), 20.0);
+    for (const LearnFailure f : { LearnFailure::SidewaysOnly, LearnFailure::VerticalOnly, LearnFailure::NothingFound, LearnFailure::TooMuch, LearnFailure::NoMemory }) {
+        const std::wstring plain = LearnFailureText(f, {}, 0.0);
+        if (plain != LearnFailureText(f, counts(0, 0, 99, 0), 20.0) && why.empty()) why = "advice_other_failures";
+    }
+    for (const LearnProgress& p : { counts(0, 0, 9, 0), counts(0, 9, 0, 0), counts(0, 0, 0, 9), counts(3, 3, 3, 3) }) { // how fast it was is not known
+        const std::wstring text = LearnFailureText(none, p, 0.0);
+        if ((text.find(L"fast") != std::wstring::npos || text.find(L"slow") != std::wstring::npos) && why.empty()) why = "advice_claims_speed";
+    }
+}
+
+void TestHudLearnerAlgorithm(TestTracker& tt) {
+    std::string why;
+    auto need = [&why](bool cond, const char* what) {
+        if (!cond && why.empty()) why = what;
+        return cond;
+    };
+    auto orbitX = [](const LearnScene& s, double t) { return static_cast<int>(s.w * (0.23 * std::sin(t * 1.1) + 0.03 * t)); };
+    auto orbitY = [](const LearnScene& s, double t) { return static_cast<int>(s.h * 0.13 * std::sin(t * 1.7)); };
+
+    // 1: a five second look around at 4K.
+    double brightRecall = 0.0, glassRecall = 0.0, changingRecall = 0.0, textRecall = 0.0, worldFalse = 1.0, rebuildMs = 1e9;
+    uint32_t excludedMax = 255, keptMin = 0, samples = 0;
+    uint64_t mergeDiff = UINT64_MAX;
+    LearnScene big(960, 540, 1);
+    const LearnRun found = RunLearner(big, 9.0, [&](LearnScene& s, double t, uint32_t i) { return s.Draw(orbitX(s, t), orbitY(s, t), i); });
+    if (need(found.failure == LearnFailure::None && found.draft, "orbit_refused")) {
+        const LearnHudDraft& d = *found.draft;
+        samples = d.samples;
+        auto share = [&](auto&& in) {
+            size_t all = 0, hit = 0;
+            for (size_t i = 0; i < d.labels.size(); ++i) {
+                if (!in(i)) continue;
+                ++all;
+                hit += d.labels[i] != 0 ? 1 : 0;
+            }
+            return all ? static_cast<double>(hit) / static_cast<double>(all) : -1.0;
+        };
+        const LearnFrame last = big.Draw(0, 0, 50);
+        brightRecall = share([&](size_t i) { return (big.bar[i] && last.mean[i] >= 150) || big.text[i]; });
+        glassRecall = share([&](size_t i) { return big.chat[i] != 0; });
+        textRecall = share([&](size_t i) { return big.text[i] != 0; });
+        worldFalse = share([&](size_t i) { return !big.nearHud[i]; });
+        const LearnScene::Box inner{ big.barBox.x0 + 3, big.barBox.y0 + 3, big.barBox.x1 - 3, big.barBox.y1 - 3 };
+        changingRecall = share([&](size_t i) { return i % d.cellsW >= inner.x0 && i % d.cellsW < inner.x1 && i / d.cellsW >= inner.y0 && i / d.cellsW < inner.y1; });
+        need(brightRecall >= 0.90, "bright_recall");
+        need(glassRecall >= 0.90, "glass_recall");
+        need(textRecall >= 0.90, "text_recall");
+        need(changingRecall >= 0.95, "changing_interior");
+        need(worldFalse >= 0.0 && worldFalse <= 0.03, "world_false");
+        need(!d.regions.empty() && d.regions.size() <= kMaxLearnRegions && d.thumb.size() == d.labels.size() && found.frames <= 90, "draft_shape");
+        for (size_t i = 1; i < d.regions.size(); ++i) need(d.regions[i].cells <= d.regions[i - 1].cells, "region_order");
+
+        // The figure is one area of its own. Left out, it is gone completely; the HUD stays fully white.
+        uint32_t w = 0, h = 0;
+        LearnedMaskSize(d.srcW, d.srcH, nullptr, w, h);
+        need(w == 2048 && h == 1152, "size_4k");
+        const LearnScene::Box& fb = big.figureBox;
+        const int figure = d.RegionAt(static_cast<float>(fb.x0 + fb.x1) * 0.5f / 960.0f, static_cast<float>(fb.y0 + fb.y1) * 0.5f / 540.0f, 0.0f);
+        const int bar = d.RegionAt(0.5f, 0.93f, 0.0f);
+        if (need(figure >= 0 && bar >= 0 && figure != bar, "figure_region")) {
+            const uint64_t kept = d.AllRegions() & ~(1ull << figure);
+            MaskPixels m;
+            float coverage = 0.0f;
+            for (int i = 0; i < 5; ++i) {
+                const double begun = QpcNowMs();
+                m = BuildLearnedMask(d, kept, w, h, nullptr, &coverage);
+                rebuildMs = std::min(rebuildMs, QpcNowMs() - begun);
+            }
+            need(coverage > 0.01f && coverage < 0.30f, "coverage");
+            auto at = [&](uint32_t cx, uint32_t cy) { return m->r8[static_cast<size_t>((cy * 2 + 1) * h / 1080) * w + (cx * 2 + 1) * w / 1920]; };
+            excludedMax = 0;
+            keptMin = 255;
+            size_t soft = 0;
+            for (uint32_t y = 0; y < d.cellsH; ++y) {
+                for (uint32_t x = 0; x < d.cellsW; ++x) {
+                    const uint8_t label = d.labels[static_cast<size_t>(y) * d.cellsW + x];
+                    if (label == figure + 1) excludedMax = std::max<uint32_t>(excludedMax, at(x, y));
+                    else if (label != 0) keptMin = std::min<uint32_t>(keptMin, at(x, y));
+                }
+            }
+            for (const uint8_t v : m->r8) soft += v > 0 && v < 255 ? 1 : 0;
+            need(excludedMax == 0, "excluded_not_black");
+            need(keptMin == 255, "kept_not_white");
+            need(soft > 2000, "edges_not_soft");
+            need(BuildLearnedMask(d, 0, w, h, nullptr, &coverage)->r8 == std::vector<uint8_t>(static_cast<size_t>(w) * h, 0) && coverage == 0.0f, "empty_set");
+
+            // Add to Mask: exactly the brighter of the two everywhere, also for an inverted mask of another size.
+            DecodedMask old;
+            old.width = 320;
+            old.height = 180;
+            old.r8.assign(320u * 180u, 255);
+            for (uint32_t y = 60; y < 120; ++y) std::memset(old.r8.data() + y * 320u + 100, static_cast<int>(y), 90);
+            const MaskPixels base = ResampleCoverage(old, true, w, h);
+            const MaskPixels both = BuildLearnedMask(d, kept, w, h, base.get());
+            mergeDiff = 0;
+            for (size_t i = 0; i < both->r8.size(); ++i) mergeDiff += both->r8[i] != std::max(base->r8[i], m->r8[i]) ? 1 : 0;
+            need(mergeDiff == 0 && base->r8[static_cast<size_t>(h / 2) * w + w / 2 - 100] == 255 - 90 && base->r8[0] == 0, "merge");
+            uint32_t bw = 0, bh = 0;
+            old.width = 3840;
+            old.height = 2160;
+            LearnedMaskSize(d.srcW, d.srcH, &old, bw, bh);
+            need(bw == 3840 && bh == 2160, "size_with_finer_base");
+            LearnedMaskSize(97, 33, nullptr, bw, bh);
+            need(bw == 97 && bh == 33, "size_small");
+            LearnedMaskSize(7680, 2160, nullptr, bw, bh);
+            need(bw == 2048 && bh == 576, "size_wide");
+        }
+    }
+
+    // A timid look around: strong, straight scenery edges stay within a narrow band the whole time.
+    double gentleFalse = 1.0, gentleRecall = 0.0;
+    const LearnRun gentle = RunLearner(big, 12.0, [&](LearnScene& s, double t, uint32_t i) {
+        return s.Draw(static_cast<int>(s.w * 0.06 * std::sin(t * 2.3)), static_cast<int>(s.h * 0.035 * std::sin(t * 3.1)), i);
+    });
+    if (need(gentle.failure == LearnFailure::None && gentle.draft, "gentle_refused")) {
+        size_t world = 0, wrong = 0, text = 0, hit = 0;
+        for (size_t i = 0; i < big.nearHud.size(); ++i) {
+            const bool on = gentle.draft->labels[i] != 0;
+            world += big.nearHud[i] ? 0 : 1;
+            wrong += !big.nearHud[i] && on ? 1 : 0;
+            text += big.text[i];
+            hit += big.text[i] && on ? 1 : 0;
+        }
+        gentleFalse = static_cast<double>(wrong) / static_cast<double>(world);
+        gentleRecall = static_cast<double>(hit) / static_cast<double>(text);
+        need(gentle.counted && gentle.progress.accepted >= kLearnTargetSamples, "gentle_counts");
+        need(gentleFalse <= 0.03, "gentle_world_false");
+        need(gentleRecall >= 0.90, "gentle_recall");
+    }
+
+    // A strong, straight horizon that swings around one row while the camera turns. It is never at one row for
+    // most of a part of the recording, so it is no HUD; a HUD in front of it is still found.
+    struct Swing { const char* name; uint32_t w, h; int across; double rows, turns; };
+    for (const Swing& sw : { Swing{ "swing_small", 224, 128, 2, 4.0, 1.0 / 15.0 }, Swing{ "swing_slow", 224, 128, 2, 3.0, 0.8 / 15.0 },
+                             Swing{ "swing_hd", 480, 270, 6, 5.0, 1.0 / 15.0 } }) {
+        LearnScene scene(sw.w, sw.h, 5);
+        for (const bool hud : { false, true }) {
+            const LearnRun r = FeedLearner(sw.h == 128 ? 895 : sw.w * 4, sw.h == 128 ? 509 : sw.h * 4, 90, [&](uint32_t i) { // also 895x509
+                return scene.DrawHorizon(sw.across * static_cast<int>(i), static_cast<int>(std::lround(sw.rows * std::sin(6.283185307179586 * sw.turns * i))), i, hud);
+            });
+            if (!need(r.counted && r.progress.ready && r.progress.movedX && r.progress.movedY, sw.name)) break;
+            if (!hud) {
+                if (!need(r.failure == LearnFailure::NothingFound && !r.draft, sw.name)) break;
+                continue;
+            }
+            if (!need(r.failure == LearnFailure::None && r.draft, sw.name)) break;
+            size_t all[4]{}, hit[4]{};
+            for (size_t i = 0; i < r.draft->labels.size(); ++i) {
+                const bool in[4] = { scene.bar[i] != 0, scene.chat[i] != 0, scene.text[i] != 0, !scene.nearHud[i] };
+                for (int k = 0; k < 4; ++k) {
+                    all[k] += in[k] ? 1 : 0;
+                    hit[k] += in[k] && r.draft->labels[i] != 0 ? 1 : 0;
+                }
+            }
+            for (int k = 0; k < 3; ++k) need(hit[k] * 10 >= all[k] * 9, sw.name);
+            need(hit[3] * 200 <= all[3], sw.name);
+        }
+    }
+
+    // Sampling times: one every fourth frame at 60 fps, and a late frame is not made up for by the next one.
+    {
+        auto taken = [](const std::vector<double>& times) {
+            double due = -1.0;
+            uint32_t count = 0;
+            for (const double t : times) {
+                if (t < due) continue;
+                due = NextLearnSampleAt(t);
+                ++count;
+            }
+            return count;
+        };
+        std::vector<double> sixty;
+        for (int i = 0; i < 600; ++i) sixty.push_back(100.0 + i / 60.0);
+        need(taken(sixty) == 150 && taken({ 0.0, 0.130, 0.134 }) == 2 && taken({ 0.0, 0.130, 0.134, 0.190, 0.1970 }) == 3, "sample_pacing");
+    }
+
+    // 2: nothing that only looks like movement is accepted.
+    LearnScene page(480, 270, 2), other(480, 270, 3);
+    auto refused = [&](const LearnRun& r, LearnFailure want, uint32_t mostAccepted) {
+        return r.counted && r.failure == want && !r.draft && !r.progress.ready && r.progress.accepted <= mostAccepted;
+    };
+    const bool still = refused(RunLearner(page, 6.0, [&](LearnScene& s, double, uint32_t i) { return s.Draw(40, 10, i); }), LearnFailure::NoMotion, 0);
+    need(still, "stationary");
+    const bool flash = refused(RunLearner(page, 6.0, [&](LearnScene& s, double, uint32_t i) { return s.Draw(40, 10, i, 0.35 + 0.1 * (i % 9)); }), LearnFailure::NoMotion, 0);
+    need(flash, "flash");
+    bool fade = refused(RunLearner(page, 9.0, [&](LearnScene& s, double t, uint32_t i) { // pages that fade through black
+        const double phase = t / 1.2;
+        LearnScene& from = static_cast<int>(phase) % 2 ? other : s;
+        return from.Draw(static_cast<int>(phase) * 37 % 160 - 80, 0, i, std::abs(std::sin(phase * 3.14159265)), false);
+    }), LearnFailure::NoMotion, 0);
+    need(fade, "menu_fade");
+    fade = refused(RunLearner(page, 20.0, [&](LearnScene& s, double t, uint32_t i) { // ten seconds down, ten seconds up
+        return (t < 10.0 ? s : other).Draw(0, 0, i, std::abs(1.0 - t / 10.0));
+    }), LearnFailure::NoMotion, 0) && fade;
+    need(fade, "slow_fade");
+    bool cut = refused(RunLearner(page, 9.0, [&](LearnScene& s, double t, uint32_t i) { return (t < 4.5 ? s : other).Draw(0, 0, i); }), LearnFailure::NoMotion, 0);
+    need(cut, "scene_cut");
+    cut = refused(RunLearner(page, 10.0, [&](LearnScene& s, double, uint32_t i) { // another place with every picture
+        return (i % 2 ? other : s).Draw(static_cast<int>(31 * i % 400) - 200, static_cast<int>(23 * i % 240) - 120, i);
+    }), LearnFailure::NoMotion, 0) && cut;
+    need(cut, "scene_cuts");
+    // A moving view inside the picture, such as a map or a character window, while the game itself stands still.
+    need(refused(RunLearner(page, 20.0, [&](LearnScene& s, double, uint32_t i) {
+        LearnFrame f = s.Draw(0, 0, i);
+        const LearnFrame inner = s.Draw(static_cast<int>(9 * i % 240) - 120, static_cast<int>(7 * i % 120) - 60, i, 1.0, false);
+        for (uint32_t y = 65; y < 200; ++y) std::memcpy(f.mean.data() + y * 480u + 120, inner.mean.data() + y * 480u + 120, 240);
+        return f;
+    }), LearnFailure::NoMotion, 0), "moving_window");
+
+    // 3: one direction alone is refused with the right advice, and accepted once the other one follows.
+    const bool sideways = refused(RunLearner(page, 6.0, [&](LearnScene& s, double t, uint32_t i) { return s.Draw(orbitX(s, t), 0, i); }), LearnFailure::SidewaysOnly, 90);
+    need(sideways, "sideways_only");
+    const bool vertical = refused(RunLearner(page, 6.0, [&](LearnScene& s, double t, uint32_t i) { return s.Draw(0, static_cast<int>(s.h * 0.4 * std::sin(t * 1.3)), i); }), LearnFailure::VerticalOnly, 90);
+    need(vertical, "vertical_only");
+    const LearnRun late = RunLearner(page, 12.0, [&](LearnScene& s, double t, uint32_t i) { return s.Draw(orbitX(s, t), t < 5.0 ? 0 : orbitY(s, t - 5.0), i); });
+    const bool recovered = late.counted && late.failure == LearnFailure::None && late.draft && late.frames > 75 && late.frames <= 120;
+    need(recovered, "second_direction");
+
+    // 4: the matcher itself, real 3D movement behind a large HUD, and the advice after a failure.
+    if (why.empty()) CheckLearnMatcher(why);
+    if (why.empty()) CheckLearnSmallWindows(why);
+    if (why.empty()) CheckLearnOrbits(why);
+    if (why.empty()) CheckLearnAdvice(why);
+
+    char mj[768]{};
+    const bool ok = why.empty();
+    std::snprintf(mj, sizeof(mj),
+                  "{\"samples\":%u,\"brightRecall\":%.4f,\"glassRecall\":%.4f,\"textRecall\":%.4f,\"changingRecall\":%.4f,\"worldFalse\":%.5f,"
+                  "\"gentleFalse\":%.5f,\"gentleRecall\":%.4f,"
+                  "\"excludedMax\":%u,\"keptMin\":%u,\"mergeDiff\":%llu,\"stillRefused\":%d,\"flashRefused\":%d,\"fadeRefused\":%d,\"cutRefused\":%d,"
+                  "\"sidewaysAdvice\":%d,\"verticalAdvice\":%d,\"recovered\":%d,\"rebuildMs\":%.3f}",
+                  samples, brightRecall, glassRecall, textRecall, changingRecall, worldFalse, gentleFalse, gentleRecall, excludedMax, keptMin,
+                  static_cast<unsigned long long>(mergeDiff), still, flash, fade, cut, sideways, vertical, recovered, rebuildMs);
+    tt.Check("hud_learner_algorithm_and_gates", ok && rebuildMs < 20.0, ok ? 1.0 : 0.0, 1.0, ok ? "" : why + " " + mj, ok ? mj : "");
+}
+
 struct MaskLiveMetrics {
     uint32_t steps = 0;
     uint64_t uploads = 0, freshDelta = 0, generationDelta = 0, hides = 0, staleCommits = 0, minPresentDelta = 0;
@@ -7096,6 +8252,1090 @@ void TestMaskLiveRepaint(const RECT* corner, TestTracker& tt) {
         detail += counts;
     }
     tt.Check("ui_mask_live_repaint", ok, ok ? 1.0 : 0.0, 1.0, detail, mj);
+}
+
+// A folder entry that appears at the very moment a learned mask would take its name.
+struct LearnSaveRace {
+    static MaskFolder* folder;
+    static std::vector<uint8_t> bytes;
+    static int runs;
+    static void Run(const wchar_t* dest) {
+        if (runs++ == 0) folder->WriteAt(dest, bytes);
+    }
+};
+MaskFolder* LearnSaveRace::folder = nullptr;
+std::vector<uint8_t> LearnSaveRace::bytes;
+int LearnSaveRace::runs = 0;
+
+std::vector<std::wstring> ListNames(const std::wstring& dir) {
+    std::vector<std::wstring> out;
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return out;
+    do {
+        const std::wstring n = fd.cFileName;
+        if (n != L"." && n != L"..") {
+            out.push_back(n + L"|" + std::to_wstring(fd.nFileSizeLow) + L"|" + std::to_wstring(fd.ftLastWriteTime.dwLowDateTime) +
+                          L"|" + std::to_wstring(fd.ftLastWriteTime.dwHighDateTime));
+        }
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+struct LearnIoMetrics {
+    uint32_t saved = 0, refused = 0, leftovers = 0;
+    uint64_t roundTripDiff = UINT64_MAX;
+    uint32_t pngDepth = 0, pngColor = 99;
+};
+
+bool CheckLearnSaves(LearnIoMetrics& m, std::string& why) {
+    auto need = [&why](bool cond, const char* what) {
+        if (!cond && why.empty()) why = what;
+        return cond;
+    };
+    MaskHookGuard hooks;
+    DecodedMask mask;
+    mask.width = 517;
+    mask.height = 131;
+    mask.r8.resize(517u * 131u);
+    for (size_t i = 0; i < mask.r8.size(); ++i) mask.r8[i] = static_cast<uint8_t>(LearnScene::Hash(static_cast<uint32_t>(i), 3, 4));
+
+    MaskFolder f(L"learn_io");
+    if (!need(!f.dir.empty(), "io_folder")) return false;
+    const std::vector<uint8_t> theirs = HalvesPng(10, 20);
+    auto save = [&](const MaskCancel& cancelled, MaskLeaf& leaf) {
+        FileIdentity id{};
+        const MaskStatus st = SaveLearnedMask(f.dir, mask, cancelled, leaf, &id);
+        if (st == MaskStatus::Ready) f.files.push_back({ f.PathOf(MaskLeafText(leaf)), id });
+        return st;
+    };
+    auto temps = [&] {
+        uint32_t n = 0;
+        for (const auto& name : ListNames(f.dir)) n += name.rfind(L".tmp_", 0) == 0 ? 1 : 0;
+        return n;
+    };
+
+    // Numbers go on after the highest one in use, whatever its spelling or kind. Nothing there is touched.
+    need(f.Write(L"learned_hud_02.png", theirs) && f.Write(L"LEARNED_HUD_007.PNG", theirs) && f.Write(L"learned_hud_x.png", theirs) &&
+         CreateDirectoryW(f.PathOf(L"Learned_Hud_09.png").c_str(), nullptr), "io_fixture");
+    f.subdirs.push_back(f.PathOf(L"Learned_Hud_09.png"));
+    const std::vector<std::wstring> before = ListNames(f.dir);
+    MaskLeaf leaf{};
+    need(save({}, leaf) == MaskStatus::Ready && MaskLeafText(leaf) == L"learned_hud_10.png", "io_number");
+    ++m.saved;
+    std::vector<std::wstring> after = ListNames(f.dir);
+    std::erase_if(after, [](const std::wstring& n) { return n.rfind(L"learned_hud_10.png|", 0) == 0; });
+    need(after == before, "io_existing_changed");
+
+    // The file passes the strict reader and holds exactly the bytes that were given.
+    const std::vector<uint8_t> png = ReadWholeFile(f.PathOf(L"learned_hud_10.png"));
+    uint32_t w = 0, h = 0;
+    need(CheckPngStructure(png, w, h) == MaskStatus::None && w == 517 && h == 131 && CheckPngImageData(png, {}) == MaskStatus::Ready, "io_strict_png");
+    if (png.size() > 26) {
+        m.pngDepth = png[24];
+        m.pngColor = png[25];
+    }
+    ComPtr<IWICImagingFactory> factory;
+    MaskPixels back;
+    if (need(SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(factory.GetAddressOf()))) &&
+             DecodeMaskPng(factory.Get(), png, {}, back) == MaskStatus::Ready && back->r8.size() == mask.r8.size(), "io_decode")) {
+        m.roundTripDiff = 0;
+        for (size_t i = 0; i < mask.r8.size(); ++i) m.roundTripDiff += back->r8[i] != mask.r8[i] ? 1 : 0;
+    }
+    need(m.roundTripDiff == 0 && m.pngDepth == 8 && m.pngColor == 0, "io_round_trip");
+
+    // Someone else takes the name at the last moment: they keep it, and the next number is used.
+    LearnSaveRace::folder = &f;
+    LearnSaveRace::bytes = theirs;
+    LearnSaveRace::runs = 0;
+    MaskTestHooks::beforeSaveRename.store(&LearnSaveRace::Run);
+    need(save({}, leaf) == MaskStatus::Ready && MaskLeafText(leaf) == L"learned_hud_12.png" && LearnSaveRace::runs == 2 &&
+         ReadWholeFile(f.PathOf(L"learned_hud_11.png")) == theirs, "io_race");
+    ++m.saved;
+    MaskTestHooks::beforeSaveRename.store(nullptr);
+
+    // Failures leave nothing behind, also when the first way to remove the file does not work.
+    const std::vector<std::wstring> settled = ListNames(f.dir);
+    for (const bool dispose : { false, true }) {
+        MaskTestHooks::failSaveFlush.store(1);
+        MaskTestHooks::failSaveDispose.store(dispose ? 1 : 0);
+        need(save({}, leaf) == MaskStatus::ReadFailed && leaf.empty() && MaskTestHooks::failSaveDispose.load() == 0, "io_write_failure");
+        ++m.refused;
+    }
+    int polls = 0;
+    need(save([&polls] { return ++polls > 2; }, leaf) == MaskStatus::None && leaf.empty(), "io_cancel");
+    ++m.refused;
+    DecodedMask bad = mask;
+    bad.r8.pop_back();
+    need(SaveLearnedMask(f.dir, bad, {}, leaf) == MaskStatus::WorkerFailed, "io_bad_size");
+    ++m.refused;
+    m.leftovers = temps();
+    need(m.leftovers == 0 && ListNames(f.dir) == settled, "io_leftovers");
+
+    // A masks folder that is a junction, and one below a folder that does not exist. Nothing is written through either.
+    TempDir real(L"learn_real"), link(L"learn_link");
+    need(!real.path.empty() && !link.path.empty() && MakeJunction(link, L"masks", real.path.substr(0, real.path.size() - 1)), "io_junction_fixture");
+    need(SaveLearnedMask(link.path + L"masks", mask, {}, leaf) == MaskStatus::Unsafe && leaf.empty() && ListNames(real.path.substr(0, real.path.size() - 1)).empty(), "io_junction");
+    ++m.refused;
+    need(SaveLearnedMask(real.path + L"missing\\masks", mask, {}, leaf) == MaskStatus::Folder &&
+         SaveLearnedMask(L"masks", mask, {}, leaf) == MaskStatus::Folder && SaveLearnedMask(real.path + L"other", mask, {}, leaf) == MaskStatus::Folder, "io_wrong_folder");
+    ++m.refused;
+    return why.empty();
+}
+
+struct LearnGpuMetrics {
+    uint32_t idleDispatches = 99, ringDepth = 0;
+    double tapMaxErr = 1e9;
+    uint64_t outputDiff = UINT64_MAX, cleanShotDiff = UINT64_MAX;
+};
+
+// A picture that turns out to be native HDR has been sampled before that is known. None of it may come out.
+bool CheckLearnGpuSafety(ID3D11Device* dev, ID3D11DeviceContext* ctx, std::string& why, TestTracker& tt) {
+    auto need = [&why](bool cond, const char* what) {
+        if (!cond && why.empty()) why = what;
+        return cond;
+    };
+    constexpr uint32_t W = 64, H = 32;
+    std::wstring err;
+    std::vector<HALF> bright(static_cast<size_t>(W) * H * 4, XMConvertFloatToHalf(4.0f));
+    std::vector<uint16_t> texels;
+    uint32_t w = 0, h = 0;
+    for (const bool unreadable : { false, true }) {
+        MaskPipe p;
+        if (!need(p.Init(dev, ctx, W, H, err) && p.UploadCode(120, err), "safety_init")) return false;
+        PipelineRunResult rr{};
+        auto frame = [&](bool reset) {
+            FrameRunParams fp = p.MaskParams();
+            fp.resetPrevStateBuffer = reset;
+            fp.captureLearn = fp.freshFrame = true;
+            return p.Run(fp, &rr);
+        };
+        auto comesOut = [&](double ms) {
+            const double end = QpcNowMs() + ms;
+            bool got = false;
+            do {
+                got = p.pipe.PollLearn(texels, w, h);
+                if (!got) Sleep(1);
+            } while (!got && QpcNowMs() < end);
+            return got;
+        };
+        need(frame(true) && rr.learnQueued && p.pipe.LearnPending() == 1 && comesOut(2000.0), "safety_sdr_control"); // proven by its own readback
+        need(p.pipe.LearnPending() == 0 && p.pipe.LearnUnsafeDrops() == 0, "safety_sdr_dropped");
+        texels.clear();
+        if (!unreadable) {
+            need(p.pipe.UploadRawPixels(bright.data(), W * 8, W, H, err) && frame(false) && rr.learnQueued, "safety_bright_sampled");
+            need(!comesOut(60.0) && texels.empty(), "safety_bright_leaked");
+            need(p.pipe.FlushSafety().status == SafetyReadStatus::Bypass, "safety_bright_not_bypass");
+            need(!comesOut(20.0) && texels.empty(), "safety_bright_leaked_after");
+            need(p.pipe.LearnPending() == 0 && p.pipe.LearnUnsafeDrops() == 1, "safety_bright_counted");
+            need(frame(false) && !rr.learnQueued && !comesOut(5.0), "safety_latched_sampled");
+            // The same once more, with the result already known when the sample is first asked for.
+            need(p.UploadCode(120, err) && frame(true) && rr.learnQueued && p.pipe.FlushSafety().status == SafetyReadStatus::ValidatedSdr &&
+                 comesOut(2000.0), "safety_new_attach");
+            texels.clear();
+            need(p.pipe.UploadRawPixels(bright.data(), W * 8, W, H, err) && frame(false) && rr.learnQueued &&
+                 p.pipe.FlushSafety().status == SafetyReadStatus::Bypass && !comesOut(20.0) && texels.empty() &&
+                 p.pipe.LearnUnsafeDrops() == 2, "safety_bright_known");
+        } else {
+            need(frame(false) && rr.learnQueued, "safety_unread_sampled");
+            p.pipe.TestFailSafetyReads(true);
+            need(!comesOut(30.0), "safety_unread_leaked");
+            p.pipe.TestFailSafetyReads(false);
+            need(!comesOut(30.0) && texels.empty() && p.pipe.PollStateStaging().failed, "safety_unread_leaked_after");
+            need(frame(false) && rr.learnQueued && comesOut(2000.0) && p.pipe.LearnUnsafeDrops() == 1, "safety_recovered"); // a later frame that can be read
+        }
+        tt.AddPipeline(p.pipe, "learn hud safety");
+    }
+    return why.empty();
+}
+
+// Each way a recording can lose samples to safety: all of them are counted, once, and none gets out.
+bool CheckLearnUnsafeDrops(ID3D11Device* dev, ID3D11DeviceContext* ctx, std::string& why) {
+    constexpr float sdr = 0.22f, bright = 4.0f;
+    auto path = [&](const char* name, std::initializer_list<float> pictures, auto&& steps) {
+        if (!why.empty()) return;
+        RenderLoopProbe p;
+        std::wstring err;
+        auto need = [&](bool cond, const char* what) {
+            if (!cond && why.empty()) why = std::string("drops_") + name + "_" + what;
+        };
+        need(p.Init(dev, ctx, err), "init");
+        for (const float v : pictures) if (why.empty()) need(p.Draw(v), "draw");
+        const auto n = static_cast<uint32_t>(pictures.size());
+        need(p.Pending() == n && p.Counts(n, 0, 0), "queued");
+        if (!why.empty()) return;
+        steps(p, need, n);
+        need(p.worker.ProgressOf(RenderLoopProbe::kRun).seen <= p.sh->testLearnSamples.load(), "analysed");
+        p.TearDown();
+    };
+    const auto one = { bright }, three = { sdr, sdr, bright }, clean = { sdr, sdr, sdr };
+    auto heartbeat = [](RenderLoopProbe& p, auto& need, uint32_t n) {
+        p.Heartbeat();
+        need(p.Latched() && p.Empty() && p.Counts(n, n, 0), "first");
+        p.Heartbeat();
+        p.Latch();
+        need(p.Counts(n, n, 0), "again");
+        p.TearDown();
+        need(p.Counts(n, n, 0), "teardown");
+    };
+    path("heartbeat_first", one, heartbeat);
+    path("heartbeat_third", three, heartbeat);
+    auto gate = [](RenderLoopProbe& p, auto& need, uint32_t n) {
+        p.Gate();
+        need(p.Latched() && p.Empty() && p.Counts(n, n, 0), "first");
+        p.Latch();
+        p.Latch();
+        need(p.Counts(n, n, 0), "again");
+        p.Heartbeat();
+        need(p.Counts(n, n, 0), "idle");
+    };
+    path("gate_first", one, gate);
+    path("gate_third", three, gate);
+    for (const bool now : { false, true }) { // a result that cannot be read, then a picture that is proven again
+        path(now ? "gate_unread" : "heartbeat_unread", clean, [&](RenderLoopProbe& p, auto& need, uint32_t n) {
+            p.FailReads(true);
+            if (now) p.Gate();
+            else p.Heartbeat();
+            need(p.Unresolved() && !p.Latched() && p.Empty() && p.Counts(n, n, 0), "first");
+            p.Heartbeat();
+            need(p.Counts(n, n, 0), "again");
+            p.FailReads(false);
+            need(p.Draw(sdr, false), "draw_recovery");
+            p.Heartbeat();
+            need(!p.Unresolved() && p.Counts(n, n, 0), "resolved");
+            need(p.Draw(sdr), "draw_proven");
+            for (const double end = QpcNowMs() + 2000.0; p.Pending() != 0 && QpcNowMs() < end; Sleep(1)) p.Heartbeat();
+            need(p.Counts(n + 1, n, 1), "recovered");
+        });
+    }
+    path("teardown_unread", clean, [](RenderLoopProbe& p, auto& need, uint32_t n) {
+        p.FailReads(true);
+        p.TearDown();
+        need(p.Unresolved() && p.Empty() && p.Counts(n, n, 0), "first");
+        p.TearDown();
+        p.Heartbeat();
+        need(p.Counts(n, n, 0), "again");
+    });
+    path("teardown_bright", three, [](RenderLoopProbe& p, auto& need, uint32_t n) {
+        p.TearDown();
+        need(p.Latched() && p.Empty() && p.Counts(n, n, 0), "first");
+    });
+    // Ending a recording, or the whole attachment, is no safety loss, whatever happens afterwards.
+    path("clean_teardown", clean, [](RenderLoopProbe& p, auto& need, uint32_t n) {
+        p.TearDown();
+        need(!p.Latched() && !p.Unresolved() && p.Empty() && p.Counts(n, 0, 0), "first");
+        p.Heartbeat();
+        need(p.Counts(n, 0, 0), "idle");
+    });
+    path("clean_cancel", clean, [&](RenderLoopProbe& p, auto& need, uint32_t n) {
+        p.EndRun();
+        need(p.Empty() && p.Counts(n, 0, 0), "first");
+        p.Heartbeat();
+        need(p.Counts(n, 0, 0), "idle");
+        need(p.Draw(bright, false), "draw_later");
+        p.Heartbeat();
+        need(p.Latched() && p.Counts(n, 0, 0), "later_bypass");
+    });
+    return why.empty();
+}
+
+// The sampling tap and the draft preview on a pipeline of their own.
+bool CheckLearnGpu(ID3D11Device* dev, ID3D11DeviceContext* ctx, LearnGpuMetrics& m, std::string& why, TestTracker& tt) {
+    auto need = [&why](bool cond, const char* what) {
+        if (!cond && why.empty()) why = what;
+        return cond;
+    };
+    constexpr uint32_t W = 255, H = 142, cw = 64, ch = 36; // not a multiple of four
+    std::wstring err;
+    MaskPipe p;
+    if (!need(p.Init(dev, ctx, W, H, err), "gpu_init")) return false;
+    std::vector<HALF> px(static_cast<size_t>(W) * H * 4);
+    std::vector<double> luma(static_cast<size_t>(W) * H);
+    for (uint32_t i = 0; i < W * H; ++i) {
+        double y = 0.0;
+        for (uint32_t c = 0; c < 3; ++c) {
+            const uint32_t code = LearnScene::Hash(i, c, 21) & 255u;
+            px[i * 4 + c] = TruncHalf(std::pow(code / 255.0, 2.2));
+            y += code / 255.0 * (c == 0 ? 0.220118 : c == 1 ? 0.692514 : 0.087368);
+        }
+        px[i * 4 + 3] = XMConvertFloatToHalf(1.0f);
+        luma[i] = y;
+    }
+    need(p.pipe.UploadRawPixels(px.data(), W * 8, W, H, err), "gpu_upload");
+    // Everything that could alter the picture before or after the tap.
+    p.settings.rcas = p.settings.denoise = p.settings.deband = p.settings.multiScale = p.settings.localHighlights = true;
+    p.SetFlat(90);
+
+    using Pixels = std::vector<uint16_t>;
+    auto draw = [&](bool learn, Pixels& out, PipelineRunResult* rr = nullptr, bool fresh = true, bool reset = true) {
+        FrameRunParams fp = p.MaskParams();
+        fp.resetPrevStateBuffer = reset;
+        fp.captureLearn = learn;
+        fp.freshFrame = fresh;
+        return p.Run(fp, rr) && p.Read(out);
+    };
+    Pixels plain, sampled;
+    for (int i = 0; i < 3; ++i) need(draw(false, plain), "gpu_idle_draw");
+    m.idleDispatches = static_cast<uint32_t>(p.pipe.LearnDispatchCount()) + (p.pipe.HasLearnResources() ? 1u : 0u);
+    need(m.idleDispatches == 0, "gpu_idle_cost");
+
+    PipelineRunResult rr{};
+    need(draw(true, sampled, &rr) && rr.learnQueued, "gpu_sample");
+    m.outputDiff = 0;
+    for (size_t i = 0; i < plain.size(); ++i) m.outputDiff += plain[i] != sampled[i] ? 1 : 0;
+    need(m.outputDiff == 0, "gpu_output_changed");
+    std::vector<uint16_t> texels;
+    uint32_t w = 0, h = 0;
+    const double end = QpcNowMs() + 2000.0;
+    while (!p.pipe.PollLearn(texels, w, h) && QpcNowMs() < end) Sleep(1);
+    if (need(w == cw && h == ch && texels.size() == static_cast<size_t>(cw) * ch * 4, "gpu_readback")) {
+        m.tapMaxErr = 0.0;
+        for (uint32_t y = 0; y < ch; ++y) {
+            for (uint32_t x = 0; x < cw; ++x) {
+                double lo = 1e9, hi = -1e9, sum = 0.0, n = 0.0;
+                for (uint32_t j = y * 4; j < std::min(H, y * 4 + 4); ++j) {
+                    for (uint32_t i = x * 4; i < std::min(W, x * 4 + 4); ++i) {
+                        const double v = luma[static_cast<size_t>(j) * W + i];
+                        lo = std::min(lo, v);
+                        hi = std::max(hi, v);
+                        sum += v;
+                        n += 1.0;
+                    }
+                }
+                const uint16_t* t = texels.data() + (static_cast<size_t>(y) * cw + x) * 4;
+                for (const auto& [got, want] : { std::pair<uint16_t, double>{ t[0], lo }, { t[1], sum / n }, { t[2], hi } }) {
+                    m.tapMaxErr = std::max(m.tapMaxErr, std::abs(XMConvertHalfToFloat(got) - want));
+                }
+            }
+        }
+        const LearnFrame lf = LearnFrameFromHalves(texels.data(), w, h);
+        need(lf.mean.size() == static_cast<size_t>(cw) * ch && std::abs(lf.mean[0] / 255.0 - XMConvertHalfToFloat(texels[1])) < 0.003, "gpu_convert");
+    }
+    need(m.tapMaxErr < 0.001, "gpu_tap_filtered");
+    std::vector<uint16_t> odd = { 0x7E00u, 0x7E00u, 0x7E00u, 0, 0x3C00u, 0xFC00u, 0x7C00u, 0 }; // not numbers, infinite, negative
+    const LearnFrame safe = LearnFrameFromHalves(odd.data(), 2, 1);
+    need(safe.mean[0] == 0 && safe.contrast[0] == 0 && safe.mean[1] == 0 && safe.contrast[1] == 255, "gpu_convert_nonfinite");
+
+    // Unread copies fill the ring and then simply stop it. Repaints and bypassed pictures are never sampled.
+    for (int i = 0; i < GpuPipeline::kLearnRing + 2; ++i) {
+        need(draw(true, sampled, &rr, true, false) && !rr.learnFailed, "gpu_ring_draw");
+        m.ringDepth += rr.learnQueued ? 1u : 0u;
+    }
+    need(m.ringDepth == GpuPipeline::kLearnRing && p.pipe.LearnPending() == GpuPipeline::kLearnRing, "gpu_ring");
+    p.pipe.ReleaseLearn(); // the recording ended: that is no loss
+    need(p.pipe.LearnPending() == 0 && p.pipe.LearnUnsafeDrops() == 0 && !p.pipe.HasLearnResources() && !p.pipe.PollLearn(texels, w, h), "gpu_release");
+    need(draw(true, sampled, &rr, false) && !rr.learnQueued && !p.pipe.HasLearnResources(), "gpu_repaint_sampled");
+    FrameRunParams latched = p.MaskParams();
+    latched.captureLearn = latched.latchBypass = true;
+    need(p.Run(latched, &rr) && !rr.learnQueued && !p.pipe.HasLearnResources(), "gpu_bypass_sampled");
+
+    // No memory for it: the picture is the same, and only the injected failure is counted.
+    p.pipe.TestFailNextLearnAlloc();
+    need(draw(true, sampled, &rr) && rr.learnFailed && !rr.learnQueued && sampled == plain && p.pipe.InjectedFailureCount() == 1 &&
+         p.pipe.FailureCount() == 0 && !p.pipe.HasLearnResources(), "gpu_alloc_failure");
+
+    // The draft: cyan on screen, in no clean screenshot, and gone without a reload of the selected mask.
+    p.settings.localHighlights = false;
+    need(p.UploadCode(255, err), "draft_white");
+    auto shoot = [&](bool draft, bool include, Pixels& screen, Pixels& shot) {
+        FrameRunParams fp = p.MaskParams();
+        fp.draftContentId = draft ? p.mask.draftContentId : 0;
+        fp.draftOverlay = p.mask.draftOverlay;
+        fp.captureShot = true;
+        fp.shotIncludeHud = include;
+        ShotSurfaces s;
+        if (!p.Run(fp, &rr) || !rr.shotQueued || !p.Read(screen) || p.pipe.PollShot(s, true) != ShotPoll::Ready || !s.after) return false;
+        shot.assign(s.after.get(), s.after.get() + screen.size());
+        return true;
+    };
+    auto draft = std::make_shared<DecodedMask>();
+    draft->width = draft->height = 1;
+    draft->r8 = { 255 };
+    p.mask.draftPixels = draft;
+    p.mask.draftContentId = 5;
+    p.mask.draftOverlay = true;
+    p.pipe.SyncDraft(p.mask);
+    const uint64_t uploads = p.pipe.MaskUploads();
+    m.cleanShotDiff = 0;
+    auto nits = [&](const Pixels& s, uint32_t c) { return 80.0f * XMConvertHalfToFloat(s[(static_cast<size_t>(20) * W + 150) * 4 + c]); };
+    const double dim = RefMasked(1207.0, 1.0);
+    for (const bool analysis : { false, true }) {
+        p.settings.analysisOverlay = analysis;
+        p.settings.showMetricsHud = p.settings.showWaveform = p.settings.showCie = false;
+        for (const bool invert : { false, true }) {
+            p.settings.invertMask = invert;
+            Pixels savedScreen, savedShot, screen, shot, included;
+            need(shoot(false, false, savedScreen, savedShot) && shoot(true, false, screen, shot) && p.pipe.DrawnDraftId() == 5 &&
+                 shoot(true, true, screen, included), "draft_shots");
+            if (!why.empty()) break;
+            for (size_t i = 0; i < shot.size(); ++i) m.cleanShotDiff += shot[i] != savedShot[i] ? 1 : 0;
+            need(included == screen && screen != savedScreen && std::abs(nits(screen, 0) - 0.45 * dim) < 0.75 &&
+                 std::abs(nits(screen, 2) - (0.45 * dim + 0.55 * 203.0)) < 0.75, "draft_view");
+        }
+    }
+    need(m.cleanShotDiff == 0, "draft_in_clean_shot");
+    p.mask.draftPixels.reset();
+    p.mask.draftContentId = 0;
+    p.pipe.SyncDraft(p.mask);
+    Pixels back, shot;
+    need(shoot(false, false, back, shot) && p.pipe.DrawnDraftId() == 0 && p.pipe.DrawnMaskId() == p.mask.contentId && p.pipe.MaskUploads() == uploads, "draft_restore");
+    std::vector<AnalysisSample> drop;
+    p.pipe.PollAnalysisStaging(drop, true);
+    tt.AddPipeline(p.pipe, "learn hud");
+    if (why.empty()) CheckLearnGpuSafety(dev, ctx, why, tt);
+    if (why.empty()) CheckLearnUnsafeDrops(dev, ctx, why);
+    return why.empty();
+}
+
+// Holds a save just before its file gets its name, until the test lets it go on.
+struct LearnSaveGate {
+    static HANDLE reached, go;
+    static void Run(const wchar_t*) {
+        SetEvent(reached);
+        WaitForSingleObject(go, 10000);
+    }
+    LearnSaveGate() {
+        reached = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        go = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        MaskTestHooks::beforeSaveRename.store(&LearnSaveGate::Run);
+    }
+    ~LearnSaveGate() { // declared before whatever owns the worker, so nobody waits here any more
+        MaskTestHooks::beforeSaveRename.store(nullptr);
+        SafeCloseHandle(reached);
+        SafeCloseHandle(go);
+    }
+    static bool Reached() { return WaitForSingleObject(reached, 5000) == WAIT_OBJECT_0; }
+    static void Open() { SetEvent(go); }
+};
+HANDLE LearnSaveGate::reached = nullptr;
+HANDLE LearnSaveGate::go = nullptr;
+
+// Forty pictures of a HUD in front of moving scenery, made once.
+const std::vector<std::vector<uint16_t>>& LearnTape() {
+    static const std::vector<std::vector<uint16_t>> tape = [] {
+        LearnScene s(224, 128, 5);
+        std::vector<std::vector<uint16_t>> out;
+        for (uint32_t i = 0; i < 40; ++i) {
+            const LearnFrame f = s.DrawHorizon(2 * static_cast<int>(i), static_cast<int>(std::lround(4.0 * std::sin(i * 0.42))), i, true);
+            std::vector<uint16_t> t(f.mean.size() * 4);
+            for (size_t c = 0; c < f.mean.size(); ++c) t[c * 4] = t[c * 4 + 1] = t[c * 4 + 2] = XMConvertFloatToHalf(f.mean[c] / 255.0f);
+            out.push_back(std::move(t));
+        }
+        return out;
+    }();
+    return tape;
+}
+bool PlayLearnTape(LearnHudWorker& w, uint64_t run) {
+    for (const auto& picture : LearnTape()) {
+        const double end = QpcNowMs() + 3000.0;
+        for (;;) {
+            std::vector<uint16_t> copy = w.TakeBuffer();
+            copy = picture;
+            if (w.Submit(run, std::move(copy), 224, 128)) break;
+            if (QpcNowMs() > end) return false;
+            Sleep(1);
+        }
+    }
+    return true;
+}
+
+// A save and everything that can end it, in every order; and clicks that were queued together. No game is involved.
+bool CheckLearnHost(std::string& why, TestTracker& tt) {
+    auto need = [&why](bool cond, const char* what) {
+        if (!cond && why.empty()) why = what;
+        return cond;
+    };
+    using S = LearnHudState;
+    MaskHookGuard hooks;
+    MaskFolder f(L"learn_host");
+    const std::vector<uint8_t> theirs = HalvesPng(40, 200), newer = HalvesPng(90, 10);
+    if (!need(f.Write(L"a.png", theirs) && f.Write(L"b.png", newer), "host_fixture")) return false;
+    LearnSaveGate gate;
+    MaskTestHooks::beforeSaveRename.store(nullptr);
+    auto own = [&f](const wchar_t* leaf) { // a learned file the test may remove again
+        HANDLE h = CreateFileW(f.PathOf(leaf).c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return false;
+        f.files.push_back({ f.PathOf(leaf), CaptureFileIdentity(h) });
+        CloseHandle(h);
+        return true;
+    };
+    auto sh = std::make_shared<AppSharedState>();
+    {
+        std::lock_guard<std::mutex> lock(sh->mutex);
+        sh->enableMaskIo = true;
+        sh->testMasksDir = f.dir;
+    }
+    HostAudit audit{ tt, sh, "learn host" };
+    OverlayHost h(sh);
+    if (!need(h.Init(false), "host_init")) return false;
+    auto snap = [&] { h.PushUiSnapshot(); std::lock_guard<std::mutex> lock(sh->mutex); return sh->uiStatus; };
+    auto until = [&](auto&& pred, double ms) {
+        const double end = QpcNowMs() + ms;
+        while (!pred() && QpcNowMs() < end) PumpHost(h, 1);
+        return pred();
+    };
+    auto draftShown = [&] { std::lock_guard<std::mutex> lock(sh->mutex); return sh->maskFrame.draftPixels != nullptr; };
+    auto queue = [&](HostCommand c) {
+        c.panicEpoch = sh->panicEpoch.load();
+        std::lock_guard<std::mutex> lock(sh->mutex);
+        sh->cmdQueue.push_back(std::move(c));
+    };
+    auto click = [&](UiControlId id) { // the command Control Studio makes from what it shows right now
+        HostCommand c{};
+        const UiStatusSnapshot u = snap();
+        if (!ControlStudio::LearnCommandForClick(id, u, 0, c)) need(ControlStudio::MaskCommandForClick(id, u, c), "host_command");
+        return c;
+    };
+    LearnHudWorker& worker = LearnHostProbe::Worker(h);
+    auto review = [&] {
+        h.StartLearnHud(false);
+        const uint64_t run = LearnHostProbe::BeginRun(h, 896, 512);
+        if (!PlayLearnTape(worker, run)) return false;
+        LearnHostProbe::FinishRun(h);
+        return until([&] { return h.LearnState() != S::Processing; }, 5000.0) && h.LearnState() == S::Review && draftShown() &&
+               worker.SpareBytes() == 0; // a review keeps no sample memory
+    };
+    auto save = [&] { h.SaveLearnHud(snap().learn.session, snap().learn.included); return LearnHostProbe::Saving(h); };
+    auto adopted = [&](const wchar_t* leaf) {
+        return until([&] { return h.LearnState() == S::Idle; }, 5000.0) && snap().settings.uiMaskFile == LeafOf(leaf) && !snap().settings.invertMask &&
+               own(leaf) && until([&] { return snap().maskStatus == MaskStatus::Ready && !draftShown(); }, 3000.0);
+    };
+    auto exists = [&](const wchar_t* leaf) { return GetFileAttributesW(f.PathOf(leaf).c_str()) != INVALID_FILE_ATTRIBUTES; };
+    const auto untouched = [&] { return ReadWholeFile(f.PathOf(L"a.png")) == theirs && ReadWholeFile(f.PathOf(L"b.png")) == newer; };
+
+    // The file is there and its result is waiting when Cancel and the rest arrive.
+    if (!need(review(), "save_review_1")) return false;
+    need(save() && !UiRenderer::SettingControlEnabled(UiControlId::BtnLearnCancel, snap()), "save_cancel_enabled");
+    const double end = QpcNowMs() + 5000.0;
+    while (LearnHostProbe::ResultsWaiting(worker) == 0 && QpcNowMs() < end) Sleep(1);
+    need(exists(L"learned_hud_01.png") && LearnHostProbe::Saving(h), "save_result_waiting");
+    queue(click(UiControlId::BtnLearnCancel));
+    h.DrainCommands();
+    need(LearnHostProbe::Saving(h), "save_cancelled_late");
+    if (!need(adopted(L"learned_hud_01.png"), "save_orphan_late")) return false;
+
+    // The file does not exist yet when Cancel, Detach and Stop arrive, all three.
+    MaskTestHooks::beforeSaveRename.store(&LearnSaveGate::Run);
+    need(review() && save() && LearnSaveGate::Reached() && !exists(L"learned_hud_02.png"), "save_paused_1");
+    queue(click(UiControlId::BtnLearnCancel));
+    h.DrainCommands();
+    need(LearnHostProbe::Saving(h) && draftShown(), "save_cancelled_early");
+    LearnHostProbe::BindTo(h, h.HostHwnd());
+    h.DetachTarget(L"test detach");
+    need(LearnHostProbe::Saving(h) && !draftShown(), "save_detach");
+    const uint64_t epoch = sh->panicEpoch.load();
+    const double stopped = QpcNowMs();
+    h.PanicHideAndDetach();
+    need(sh->panicEpoch.load() == epoch + 1 && QpcNowMs() - stopped < 1000.0 && LearnHostProbe::Saving(h) && !draftShown(), "save_stop");
+    PumpHost(h, 20);
+    need(LearnHostProbe::Saving(h) && !exists(L"learned_hud_02.png"), "save_stop_waits");
+    LearnSaveGate::Open();
+    need(until([&] { return h.LearnState() != S::Processing; }, 5000.0) && !LearnHostProbe::HoldsDraft(h) && !draftShown(), "save_stop_draft");
+    if (!need(adopted(L"learned_hud_02.png"), "save_orphan_stop")) return false;
+
+    // HDR moves to another window meanwhile.
+    need(review() && save() && LearnSaveGate::Reached(), "save_paused_2");
+    LearnHostProbe::BindTo(h, h.HostHwnd());
+    LearnHostProbe::MoveTo(h, GetDesktopWindow());
+    need(LearnHostProbe::Saving(h) && !draftShown(), "save_target_change");
+    LearnSaveGate::Open();
+    if (!need(adopted(L"learned_hud_03.png"), "save_orphan_target")) return false;
+    MaskTestHooks::beforeSaveRename.store(nullptr);
+
+    // A save that fails goes back to the review, unless the game is gone by then.
+    const std::vector<std::wstring> settled = ListNames(f.dir);
+    need(review(), "save_review_2");
+    MaskTestHooks::failSaveFlush.store(1);
+    need(save() && until([&] { return h.LearnState() != S::Processing; }, 5000.0) && h.LearnState() == S::Review && !LearnHostProbe::Saving(h) &&
+         draftShown() && snap().learn.message.find(L"Save Mask again") != std::wstring::npos, "save_failed_review");
+    MaskTestHooks::failSaveFlush.store(1);
+    need(save(), "save_again");
+    LearnHostProbe::BindTo(h, h.HostHwnd());
+    h.DetachTarget(L"test detach");
+    need(until([&] { return h.LearnState() != S::Processing; }, 5000.0) && h.LearnState() == S::Failed && !draftShown() &&
+         snap().learn.message.find(L"Learn HUD again") != std::wstring::npos && ListNames(f.dir) == settled, "save_failed_detached");
+    if (!need(untouched(), "save_touched_others")) return false;
+
+    // The worker by itself: once Cancel or SignalStop has returned, no file appears any more.
+    if (why.empty()) {
+        MaskTestHooks::beforeSaveRename.store(&LearnSaveGate::Run);
+        for (const bool stop : { false, true }) {
+            LearnHudWorker w;
+            LearnEvent e;
+            const double limit = QpcNowMs() + 5000.0;
+            need(w.Start(), "worker_start");
+            w.Begin(1, 896, 512, nullptr, false);
+            need(PlayLearnTape(w, 1), "worker_tape");
+            w.Finish(1);
+            while (!w.TryTake(e) && QpcNowMs() < limit) Sleep(1);
+            need(e.kind == LearnEvent::Kind::Draft && w.SpareBytes() == 0, "worker_draft");
+            w.Save(1, kLearnAllRegions, f.dir);
+            need(LearnSaveGate::Reached(), "worker_paused");
+            if (stop) w.SignalStop();
+            else w.Cancel();
+            LearnSaveGate::Open();
+            if (stop) need(WaitForSingleObject(w.ThreadHandle(), 5000) == WAIT_OBJECT_0, "worker_stop");
+            else {
+                w.Begin(2, 896, 512, nullptr, false); // it has moved on once it answers this
+                w.Finish(2);
+                while (!w.TryTake(e) && QpcNowMs() < limit) Sleep(1);
+                need(e.run == 2 && e.kind == LearnEvent::Kind::Failed, "worker_cancel");
+            }
+            need(ListNames(f.dir) == settled, "worker_orphan");
+        }
+        MaskTestHooks::beforeSaveRename.store(nullptr);
+    }
+
+    // An analysis that cannot keep up: samples are refused at once, and told apart from a recording that is over.
+    if (why.empty()) {
+        LearnHudWorker w;
+        need(w.Start(), "busy_start");
+        w.Begin(7, 3840, 2160, nullptr, false);
+        const std::vector<uint16_t> gray(static_cast<size_t>(960) * 540 * 4, XMConvertFloatToHalf(0.5f));
+        std::vector<std::vector<uint16_t>> batch(24, gray);
+        uint32_t taken = 0, full = 0;
+        double longest = 0.0;
+        for (auto& b : batch) {
+            bool queueFull = false;
+            const double begun = QpcNowMs();
+            const bool ok = w.Submit(7, std::move(b), 960, 540, &queueFull);
+            longest = std::max(longest, QpcNowMs() - begun);
+            taken += ok ? 1 : 0;
+            full += queueFull ? 1 : 0;
+            need(ok != queueFull, "busy_reason");
+        }
+        bool queueFull = true;
+        need(!w.Submit(6, std::vector<uint16_t>(gray), 960, 540, &queueFull) && !queueFull, "busy_other_run");
+        need(taken >= LearnHudWorker::kMaxQueuedSamples && full > 0 && taken + full == 24 && longest < 100.0, "busy_refused");
+        w.Finish(7);
+        LearnEvent e;
+        const double limit = QpcNowMs() + 5000.0;
+        while (!w.TryTake(e) && QpcNowMs() < limit) Sleep(1);
+        // The numbers survive the recording they belong to.
+        need(e.run == 7 && e.kind == LearnEvent::Kind::Failed && e.failure == LearnFailure::NoMotion && e.progress.seen == taken &&
+             e.progress.first == 1 && e.progress.noDetail == taken - 1 && LearnCountsAddUp(e.progress), "busy_numbers");
+        w.Cancel();
+        need(w.ProgressOf(7).seen == 0, "busy_cancelled");
+        batch.clear();
+
+        // From there to what the user reads.
+        h.StartLearnHud(false);
+        const uint64_t run = LearnHostProbe::BeginRun(h, 896, 512);
+        const std::vector<uint16_t> dark(static_cast<size_t>(224) * 128 * 4, XMConvertFloatToHalf(0.02f));
+        for (uint32_t i = 0; i < 6; ++i) {
+            const double end2 = QpcNowMs() + 3000.0;
+            while (!worker.Submit(run, std::vector<uint16_t>(dark), 224, 128) && QpcNowMs() < end2) Sleep(1);
+        }
+        LearnHostProbe::FinishRun(h);
+        need(until([&] { return h.LearnState() != S::Processing; }, 5000.0) && h.LearnState() == S::Failed &&
+             snap().learn.message.find(L"brighter") != std::wstring::npos, "advice_shown");
+    }
+
+    // Two clicks that were both fine when they were made, carried out one right after the other.
+    auto select = [&](const wchar_t* leaf) {
+        Settings s = snap().settings;
+        s.uiMaskFile = LeafOf(leaf);
+        s.invertMask = false;
+        h.ApplySettings(s, false);
+        return until([&] { return snap().maskUsable && snap().maskStatus == MaskStatus::Ready && snap().maskCatalog && !snap().maskCatalog->leaves.empty(); }, 3000.0);
+    };
+    if (!need(select(L"a.png"), "batch_select")) return false;
+    auto idle = [&] { h.CancelLearnHud(snap().learn.session); return h.LearnState() == S::Idle; };
+    for (const UiControlId second : { UiControlId::BtnMaskNext, UiControlId::BtnMaskPrev, UiControlId::ChkInvertMask, UiControlId::ChkMaskOverlay }) {
+        const Settings before = snap().settings;
+        const HostCommand start = click(UiControlId::BtnLearnHud), then = click(second);
+        queue(start);
+        queue(then);
+        h.DrainCommands();
+        need(h.LearnState() == S::Armed && snap().settings == before && !snap().maskOverlay && idle(), "batch_changed_mask");
+        queue(click(second)); // the very same click counts when nothing is being learned
+        h.DrainCommands();
+        need(second == UiControlId::ChkMaskOverlay ? snap().maskOverlay : !(snap().settings == before), "batch_control");
+        if (second == UiControlId::ChkMaskOverlay) break; // left on
+        need(select(L"a.png"), "batch_select_again");
+    }
+    {
+        const HostCommand start = click(UiControlId::BtnLearnHud), leave = click(UiControlId::CmbPreview);
+        need(leave.type == HostCommandType::ToggleMaskOverlay && leave.flag, "batch_leave_command");
+        queue(start);
+        queue(leave);
+        h.DrainCommands();
+        need(h.LearnState() == S::Armed && !snap().maskOverlay && idle(), "batch_leave_overlay");
+    }
+
+    // Add to Mask is about one picture, drawn one way, and the last recording the click knew of.
+    HostCommand add = click(UiControlId::BtnLearnAdd);
+    const uint64_t content = snap().maskContentId;
+    need(f.Rewrite(L"a.png", HalvesPng(77, 155), true), "add_rewrite");
+    h.RefreshMasks();
+    need(until([&] { return snap().maskContentId != content && snap().maskUsable; }, 3000.0) && snap().settings.uiMaskFile == LeafOf(L"a.png"), "add_refresh");
+    auto refused = [&](const char* what) {
+        queue(add);
+        h.DrainCommands();
+        need(h.LearnState() == S::Idle, what);
+        add = click(UiControlId::BtnLearnAdd);
+    };
+    refused("add_other_content");
+    h.EditSetting(SettingField::InvertMask, SettingOp::Toggle, 0.0f);
+    refused("add_other_invert");
+    h.StartLearnHud(false);
+    need(idle(), "add_between");
+    refused("add_old_session");
+    HostCommand start = click(UiControlId::BtnLearnHud);
+    h.StartLearnHud(false);
+    need(idle(), "start_between");
+    queue(start);
+    h.DrainCommands();
+    need(h.LearnState() == S::Idle, "start_old_session");
+    queue(click(UiControlId::BtnLearnAdd));
+    h.DrainCommands();
+    need(h.LearnState() == S::Armed && snap().learn.adding && snap().settings.invertMask && idle(), "add_current");
+    return why.empty();
+}
+
+// Save Mask may create exactly the file name that is selected already: one that was missing, or one whose old
+// picture is still loaded. The new picture must be the one in use, and the draft stays up until it is, or until
+// HDR is stopped: before the file exists, or after that while it is still being read back.
+void CheckLearnSameName(std::string& why, TestTracker& tt) {
+    using S = LearnHudState;
+    struct Case {
+        const char* name;
+        bool cached, detach;
+        enum class After { None, Detach, Panic } after = After::None; // once the save is done and the host is Idle
+    };
+    for (const Case& k : { Case{ "missing", false, false }, Case{ "cached", true, false }, Case{ "cached_detached", true, true },
+                          Case{ "saved_detach", true, false, Case::After::Detach }, Case{ "saved_panic", true, false, Case::After::Panic } }) {
+        auto need = [&](bool cond, const char* what) { // every failure is listed, for each case by itself
+            if (!cond) why += (why.empty() ? "" : " ") + std::string("same_name_") + k.name + ":" + what;
+            return cond;
+        };
+        MaskHookGuard hooks;
+        struct Event {
+            HANDLE h = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+            ~Event() { SafeCloseHandle(h); }
+        } barrier; // outlives the host and its reader
+        MaskFolder f(L"learn_same");
+        const MaskLeaf leaf = LeafOf(L"learned_hud_02.png");
+        const std::wstring path = f.PathOf(L"learned_hud_02.png");
+        const std::vector<uint8_t> first = HalvesPng(40, 200);
+        if (!need(barrier.h && f.Write(L"learned_hud_01.png", first) &&
+                  (!k.cached || f.Write(L"learned_hud_02.png", GrayPng(64, 32, [](uint32_t, uint32_t) { return static_cast<uint8_t>(155); }))), "fixture")) continue;
+        auto sh = std::make_shared<AppSharedState>();
+        {
+            std::lock_guard<std::mutex> lock(sh->mutex);
+            sh->enableMaskIo = true;
+            sh->testMasksDir = f.dir;
+        }
+        HostAudit audit{ tt, sh, "learn same name" };
+        OverlayHost h(sh);
+        if (!need(h.Init(false), "init")) continue;
+        auto snap = [&] { h.PushUiSnapshot(); std::lock_guard<std::mutex> lock(sh->mutex); return sh->uiStatus; };
+        auto frame = [&] { std::lock_guard<std::mutex> lock(sh->mutex); return sh->maskFrame; };
+        auto until = [&](auto&& pred) {
+            const double end = QpcNowMs() + 5000.0;
+            while (!pred() && QpcNowMs() < end) PumpHost(h, 1);
+            return pred();
+        };
+
+        Settings s = snap().settings;
+        s.uiMaskFile = leaf;
+        h.ApplySettings(s, false);
+        need(until([&] { return snap().maskStatus == (k.cached ? MaskStatus::Ready : MaskStatus::Missing); }), "selected");
+        const MaskFrameState old = frame();
+        if (k.cached) {
+            need(old.pixels && old.pixels->width == 64 && old.pixels->height == 32 && old.pixels->r8 == std::vector<uint8_t>(64 * 32, 155), "old_pixels");
+            if (!need(MoveFileExW(path.c_str(), (f.root.path + L"aside.png").c_str(), 0) != 0, "move_aside")) continue;
+            f.root.Own(L"aside.png", f.files.back().second);
+        } else {
+            need(!old.pixels && !snap().maskUsable, "old_pixels");
+        }
+        const std::vector<std::wstring> before = ListNames(f.dir);
+        need(before.size() == 1, "one_file_before");
+
+        h.StartLearnHud(false);
+        LearnHudWorker& worker = LearnHostProbe::Worker(h);
+        const bool played = PlayLearnTape(worker, LearnHostProbe::BeginRun(h, 896, 512));
+        LearnHostProbe::FinishRun(h);
+        if (!need(played && until([&] { return h.LearnState() == S::Review; }), "review")) continue;
+        const MaskPixels wanted = frame().draftPixels;
+        if (!need(wanted && wanted->width != 64 && wanted->height != 32 && std::count(wanted->r8.begin(), wanted->r8.end(), 255) > 1000 &&
+                  std::count(wanted->r8.begin(), wanted->r8.end(), 0) > 1000, "draft")) continue;
+
+        // The reader is held back, so the time between the save and its reload can be looked at.
+        const uint64_t serial = LearnHostProbe::MaskRequestSerial(h);
+        MaskTestHooks::workerBarrier.store(barrier.h);
+        h.SaveLearnHud(snap().learn.session, snap().learn.included);
+        need(LearnHostProbe::Saving(h), "saving");
+        if (k.detach) { // no tick in between: the result cannot have been taken yet
+            LearnHostProbe::BindTo(h, h.HostHwnd());
+            h.DetachTarget(L"test detach");
+            need(LearnHostProbe::Saving(h) && !frame().draftPixels, "detach_clears_draft");
+        }
+        need(until([&] { return h.LearnState() == S::Idle; }), "saved");
+        for (int i = 0; i < 2; ++i) {
+            const MaskFrameState now = frame();
+            need(LearnHostProbe::MaskRequestSerial(h) == serial + 1 && LearnHostProbe::MaskRefreshing(h), "reload_requested");
+            need(LearnHostProbe::HoldsDraft(h) == !k.detach && now.draftPixels == (k.detach ? nullptr : wanted) && !now.draftOverlay, "draft_held");
+            need(now.contentId == old.contentId && now.pixels == old.pixels, "old_until_read");
+            PumpHost(h, 60);
+        }
+        if (k.after != Case::After::None) { // the save is over, its file is not read yet, and the draft is still up
+            const MaskFrameState held = frame();
+            need(h.LearnState() == S::Idle && LearnHostProbe::MaskRefreshing(h) && LearnHostProbe::HoldsDraft(h) &&
+                 LearnHostProbe::HoldSerial(h) == serial + 1 && held.draftPixels == wanted && held.draftContentId != 0, "held_before_stop");
+            if (k.after == Case::After::Panic) h.PanicHideAndDetach();
+            else h.DetachTarget(L"test detach");
+            for (int i = 0; i < 2; ++i) { // on return, and after more ticks with the reader still blocked
+                const MaskFrameState now = frame();
+                need(!LearnHostProbe::HoldsDraft(h) && LearnHostProbe::HoldSerial(h) == 0 && !now.draftPixels && now.draftContentId == 0,
+                     i == 0 ? "stop_clears_draft" : "stop_keeps_it_clear");
+                need(LearnHostProbe::MaskRequestSerial(h) == serial + 1 && LearnHostProbe::MaskRefreshing(h) && now.leaf == leaf &&
+                     snap().settings.uiMaskFile == leaf && now.contentId == old.contentId && now.pixels == old.pixels, "stop_keeps_reload");
+                if (i == 0) PumpHost(h, 60);
+            }
+        }
+        MaskTestHooks::workerBarrier.store(nullptr);
+        SetEvent(barrier.h);
+        need(until([&] { return !LearnHostProbe::MaskRefreshing(h) && !LearnHostProbe::HoldsDraft(h) && !frame().draftPixels; }), "settled");
+
+        const UiStatusSnapshot u = snap();
+        const MaskFrameState now = frame();
+        need(LearnHostProbe::MaskRequestSerial(h) == serial + 1, "one_request");
+        need(now.contentId > old.contentId && u.maskContentId == now.contentId, "content_id");
+        need(u.maskStatus == MaskStatus::Ready && u.maskUsable && u.settings.uiMaskFile == leaf && now.leaf == leaf && !u.settings.invertMask, "ready");
+        need(now.pixels && now.pixels->width == wanted->width && now.pixels->height == wanted->height, "size");
+        need(now.pixels && now.pixels->r8 == wanted->r8, "pixels");
+
+        // One new file with that very picture; everything else is as it was.
+        HANDLE mine = CreateFileW(path.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (need(mine != INVALID_HANDLE_VALUE, "file")) {
+            f.files.push_back({ path, CaptureFileIdentity(mine) });
+            CloseHandle(mine);
+        }
+        ComPtr<IWICImagingFactory> factory;
+        MaskPixels disk;
+        need(SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(factory.GetAddressOf()))) &&
+             DecodeMaskPng(factory.Get(), ReadWholeFile(path), {}, disk) == MaskStatus::Ready && disk->width == wanted->width &&
+             disk->height == wanted->height && disk->r8 == wanted->r8, "file_pixels");
+        std::vector<std::wstring> after = ListNames(f.dir);
+        need(after.size() == 2 && std::erase_if(after, [](const std::wstring& n) { return n.rfind(L"learned_hud_02.png|", 0) == 0; }) == 1 &&
+             after == before && ReadWholeFile(f.PathOf(L"learned_hud_01.png")) == first, "other_files");
+    }
+}
+
+struct LearnLiveMetrics {
+    uint32_t aborts = 0;
+    double samplesPerSecond = 0.0;
+    uint32_t settingsTouched = 99, filesBeforeSave = 99;
+};
+
+// From the click to a saved and loaded mask, over a small window whose scenery moves.
+bool RunLearnLive(OverlayHost& h, AppSharedState& sh, HWND target, MaskFolder& f, LearnLiveMetrics& m, std::string& stage) {
+    MaskLive live(h, sh);
+    using S = LearnHudState;
+    auto reach = [&](S want, double ms) { return live.Until([&] { return h.LearnState() == want; }, ms); };
+    auto released = [&] { return live.Until([&] { return !sh.testLearnResources.load(); }, 1000.0); };
+    auto learn = [&] { return live.Snap().learn; };
+    auto report = [&] { std::lock_guard<std::mutex> lock(sh.mutex); return sh.learnRender; };
+    auto addsUp = [](const LearnRenderReport& r) { // nothing is lost without being counted, and nothing twice
+        return r.eligible >= r.queued + r.ringFull && r.queued >= r.mapped + r.unsafeDropped && r.mapped >= r.submitted + r.queueFull;
+    };
+    sh.testMaskProbe.store(true);
+    sh.testLearnCountdownMs.store(120);
+
+    stage = "armed_before_visible"; // clicked first, game second: it waits, and starts by itself
+    h.StartLearnHud(false);
+    if (h.LearnState() != S::Armed || sh.testLearnSamples.load() != 0 || sh.testLearnResources.load() || report().run != 0) return false;
+    if (!WaitForState(h, OverlayState::Visible, 4000) || !reach(S::Countdown, 2000.0) || !reach(S::Recording, 1000.0)) return false;
+    if (!live.Until([&] { return sh.testLearnResources.load() && sh.testLearnSamples.load() >= 2; }, 2000.0)) return false;
+    stage = "cancel";
+    h.CancelLearnHud(learn().session + 1); // another recording's Cancel
+    if (h.LearnState() != S::Recording) return false;
+    h.CancelLearnHud(learn().session);
+    if (h.LearnState() != S::Idle || !released() || h.State() != OverlayState::Visible) return false;
+    stage = "report_cancelled"; // final numbers, and nothing is counted while nothing is recorded
+    const LearnRenderReport ended = report();
+    if (ended.run == 0 || ended.failed || ended.submitted < 2 || ended.submitted > sh.testLearnSamples.load() || !addsUp(ended)) return false;
+    PumpHost(h, 150);
+    const LearnRenderReport idle = report();
+    if (!(idle == ended)) return false;
+
+    stage = "record";
+    Settings settings{};
+    uint64_t version = 0, baseline = 0;
+    {
+        std::lock_guard<std::mutex> lock(sh.mutex);
+        settings = sh.settings;
+        version = sh.settingsVersion;
+        baseline = sh.presetBaselineRevision;
+    }
+    h.StartLearnHud(false);
+    if (!reach(S::Recording, 2000.0)) return false;
+    const uint64_t first = sh.testLearnSamples.load();
+    const double begun = QpcNowMs();
+    live.Until([&] { return h.LearnState() != S::Recording; }, 21000.0);
+    m.samplesPerSecond = static_cast<double>(sh.testLearnSamples.load() - first) * 1000.0 / (QpcNowMs() - begun);
+    stage = "review";
+    if (!reach(S::Review, 3000.0)) {
+        stage += ": " + WideToUtf8(learn().message);
+        return false;
+    }
+    const LearnHudStatus first_review = learn();
+    if (!released()) return false;
+    const LearnRenderReport done = report();
+    if (done.run <= ended.run || done.failed || done.submitted < kLearnTargetSamples || done.unsafeDropped != 0 || !addsUp(done) ||
+        done.submitted + ended.submitted > sh.testLearnSamples.load()) {
+        stage = "report_recorded";
+        return false;
+    }
+    if (!released() || !first_review.draft || first_review.draft->srcW != kHelperClientW || first_review.draft->srcH != kHelperClientH) return false;
+    const int bar = first_review.draft->RegionAt(20.0f / 96.0f, 10.0f / 32.0f, 0.0f);
+    if (bar < 0 || first_review.included != first_review.draft->AllRegions()) return false;
+    stage = "draft_shown";
+    if (!live.Until([&] { return live.Probe().draftId != 0; }, 1500.0)) return false;
+    const uint64_t drawn = live.Probe().draftId;
+    stage = "toggle";
+    const auto session = first_review.session;
+    h.ToggleLearnRegion(session, static_cast<uint32_t>(bar));
+    if (!live.Until([&] { return learn().coverage < first_review.coverage && live.Probe().draftId > drawn; }, 1500.0)) return false;
+    h.SaveLearnHud(session, first_review.included); // from before the last click: not what is on screen now
+    h.ToggleLearnRegion(session, 64);
+    if (h.LearnState() != S::Review) return false;
+    h.ToggleLearnRegion(session, static_cast<uint32_t>(bar));
+    if (!live.Until([&] { return learn().coverage == first_review.coverage; }, 1500.0) || learn().included != first_review.included) return false;
+
+    stage = "draft_isolated"; // no setting, preset marker, Undo step or file knows about any of this
+    const UiStatusSnapshot during = live.Snap();
+    {
+        std::lock_guard<std::mutex> lock(sh.mutex);
+        m.settingsTouched = (sh.settings == settings ? 0u : 1u) + (sh.settingsVersion == version ? 0u : 1u) +
+                            (sh.presetBaselineRevision == baseline ? 0u : 1u) + (during.presetDirty ? 1u : 0u) + (during.hasUndo ? 1u : 0u);
+    }
+    m.filesBeforeSave = static_cast<uint32_t>(ListNames(f.dir).size());
+    if (m.settingsTouched != 0 || m.filesBeforeSave != 0 || during.maskUsable) return false;
+
+    stage = "save";
+    h.SaveLearnHud(session, first_review.included);
+    if (h.LearnState() != S::Processing || !reach(S::Idle, 3000.0)) return false;
+    const std::wstring file = f.PathOf(L"learned_hud_01.png");
+    HANDLE mine = CreateFileW(file.c_str(), FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (mine == INVALID_HANDLE_VALUE) return false;
+    f.files.push_back({ file, CaptureFileIdentity(mine) });
+    CloseHandle(mine);
+    stage = "saved_mask_loaded";
+    if (!live.Until([&] {
+            const auto u = live.Snap();
+            const auto s = live.Probe();
+            return u.maskStatus == MaskStatus::Ready && u.maskUsable && s.draftId == 0 && s.contentId == u.maskContentId && s.contentId != 0;
+        })) return false;
+    const UiStatusSnapshot saved = live.Snap();
+    if (saved.settings.uiMaskFile != LeafOf(L"learned_hud_01.png") || saved.settings.invertMask || !saved.presetDirty || saved.hasUndo ||
+        saved.maskOverlay || saved.maskWidth != kHelperClientW || !saved.maskCatalog || saved.maskCatalog->leaves.size() != 1 ||
+        ListNames(f.dir).size() != 1) return false;
+
+    // Everything that ends a recording early gives the memory back and leaves the mask alone.
+    auto aborted = [&](const char* name, bool add, auto&& event) {
+        stage = name;
+        if (!WaitForState(h, OverlayState::Visible, 5000)) return false;
+        h.StartLearnHud(add);
+        if (!reach(S::Recording, 2500.0) || !live.Until([&] { return sh.testLearnResources.load(); }, 2000.0)) return false;
+        event();
+        if (!reach(S::Failed, 2500.0) || learn().message.empty() || !released()) return false;
+        if (!(live.Snap().settings == saved.settings) || live.Probe().draftId != 0 || !live.Snap().maskUsable) return false;
+        ++m.aborts;
+        return true;
+    };
+    if (!aborted("abort_timeout", false, [&] { sh.testLearnTimeoutMs.store(1); h.CancelLearnHud(learn().session); h.StartLearnHud(false); })) return false;
+    sh.testLearnTimeoutMs.store(0);
+    if (!aborted("abort_resize", true, [&] {
+            DWORD_PTR done = 0;
+            SendMessageTimeoutW(target, WM_APP + 31, kHelperResizedW, kHelperResizedH, SMTO_ABORTIFHUNG, 1000, &done);
+        })) return false;
+    if (!aborted("abort_device_loss", true, [&] { sh.testInjectDeviceLossOnce.store(true); })) return false;
+    if (!aborted("abort_detach", false, [&] { h.DetachTarget(L"test detach"); })) return false;
+    h.SetSourceAcknowledgedSdr(true);
+    if (!h.AttachTarget(target, true)) return false;
+    stage = "abort_no_memory"; // HDR goes on as if nothing had happened
+    if (!WaitForState(h, OverlayState::Visible, 4000)) return false;
+    const uint64_t injected = sh.injectedErrorCount.load();
+    sh.testInjectLearnAllocFail.store(1);
+    h.StartLearnHud(true);
+    if (!reach(S::Failed, 3000.0) || learn().message.find(L"graphics memory") == std::wstring::npos || sh.injectedErrorCount.load() != injected + 1 ||
+        sh.testLearnResources.load() || h.State() != OverlayState::Visible) return false;
+    if (const LearnRenderReport r = report(); !r.failed || r.eligible != 1 || r.queued != 0 || r.ringFull != 0 || !addsUp(r)) return false;
+    sh.testInjectLearnAllocFail.store(0);
+    ++m.aborts;
+    if (!aborted("abort_stop", false, [&] { h.PanicHideAndDetach(); })) return false;
+    h.SetSourceAcknowledgedSdr(true);
+    if (!h.AttachTarget(target, true)) return false;
+    if (!aborted("abort_bypass", true, [&] { sh.testInjectOverRangeFrameOnce.store(1); })) return false;
+    stage = "after";
+    return ListNames(f.dir).size() == 1 && m.aborts == 7;
+}
+
+void TestHudLearnerIoAndLive(ID3D11Device* dev, ID3D11DeviceContext* ctx, const RECT* corner, TestTracker& tt) {
+    std::string why;
+    LearnIoMetrics io{};
+    LearnGpuMetrics gpu{};
+    LearnLiveMetrics liveM{};
+    CheckLearnSaves(io, why);
+    if (why.empty()) CheckLearnGpu(dev, ctx, gpu, why, tt);
+    if (why.empty()) CheckLearnHost(why, tt);
+    if (why.empty()) CheckLearnSameName(why, tt);
+
+    // Without a folder of its own a test may not even look at the program's own masks folder.
+    const std::wstring own = GetExeDirectory() + L"masks";
+    const std::vector<std::wstring> ownBefore = ListNames(own);
+    uint32_t guarded = 0;
+    if (why.empty()) {
+        for (const bool io_on : { false, true }) {
+            auto sh = std::make_shared<AppSharedState>();
+            sh->enableMaskIo = io_on;
+            HostAudit audit{ tt, sh, "learn guard" };
+            OverlayHost h(sh);
+            if (!h.Init(false)) break;
+            h.StartLearnHud(false);
+            PumpHost(h, 40);
+            guarded += h.LearnState() == LearnHudState::Failed ? 1 : 0;
+        }
+        if (guarded != 2) why = "app_folder_guard";
+    }
+
+    LiveResult live;
+    std::string stage = "helper";
+    if (why.empty() && corner) {
+        MaskFolder f(L"learn_live");
+        HelperProcess helper(*corner, L"pan");
+        if (helper.Window() && !f.dir.empty()) {
+            RunLive(helper.Window(), live, [&f](AppSharedState& sh) {
+                std::lock_guard<std::mutex> lock(sh.mutex);
+                sh.enableMaskIo = true;
+                sh.testMasksDir = f.dir;
+            }, [&](OverlayHost& h, AppSharedState& sh) { return RunLearnLive(h, sh, helper.Window(), f, liveM, stage); }, &stage);
+        }
+        tt.runtimeErrorCount += live.errors;
+        if (!live.ok || live.errors != 0) why = live.detail;
+    } else if (why.empty()) {
+        why = "no Display 2 corner";
+    }
+    if (why.empty() && ListNames(own) != ownBefore) why = "app_folder_touched";
+    if (why.empty() && !(liveM.samplesPerSecond > 5.0 && liveM.samplesPerSecond <= 15.5)) why = "sample_rate " + std::to_string(liveM.samplesPerSecond);
+
+    char mj[512]{};
+    const bool ok = why.empty();
+    if (ok) {
+        std::snprintf(mj, sizeof(mj),
+                      "{\"saved\":%u,\"refused\":%u,\"leftovers\":%u,\"roundTripDiff\":%llu,\"pngDepth\":%u,\"pngColor\":%u,\"idleDispatches\":%u,"
+                      "\"ringDepth\":%u,\"outputDiff\":%llu,\"cleanShotDiff\":%llu,\"guarded\":%u,\"aborts\":%u,\"settingsTouched\":%u,"
+                      "\"filesBeforeSave\":%u,\"frameCb\":%zu,\"tapMaxErr\":%.7f,\"samplesPerSecond\":%.3f}",
+                      io.saved, io.refused, io.leftovers, static_cast<unsigned long long>(io.roundTripDiff), io.pngDepth, io.pngColor,
+                      gpu.idleDispatches, gpu.ringDepth, static_cast<unsigned long long>(gpu.outputDiff),
+                      static_cast<unsigned long long>(gpu.cleanShotDiff), guarded, liveM.aborts, liveM.settingsTouched, liveM.filesBeforeSave,
+                      sizeof(FrameCB), gpu.tapMaxErr, liveM.samplesPerSecond);
+    }
+    tt.Check("hud_learner_io_and_live_pipeline", ok, ok ? 1.0 : 0.0, 1.0, why, mj);
 }
 
 } // namespace
@@ -7947,6 +10187,7 @@ int RunSelfTest(bool injectDeliberateFailure) {
         TestHelperBounds(gotCorner ? &corner : nullptr, tt);
         TestCommandHardening(tt, livePeak);
         TestMaskLiveRepaint(gotCorner ? &corner : nullptr, tt);
+        TestHudLearnerIoAndLive(dev.Get(), ctx.Get(), gotCorner ? &corner : nullptr, tt);
     }
 
     // 2x same-HWND device recovery
@@ -8182,6 +10423,7 @@ int RunSelfTest(bool injectDeliberateFailure) {
     TestMaskPresetV4(tt);
     TestMaskGpuRolloff(dev.Get(), ctx.Get(), tt);
     TestMaskPreviewAndShots(dev.Get(), ctx.Get(), tt);
+    TestHudLearnerAlgorithm(tt);
     TestAnalysisDiscipline(dev.Get(), ctx.Get(), tt);
     TestScreenshotHardening(tt);
     TestSafetySequences(dev.Get(), ctx.Get(), tt);

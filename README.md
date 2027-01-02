@@ -71,7 +71,7 @@ Screen brightness is measured in **nits** (the standard unit for display brightn
 |---|---|
 | **Tone & Color** | Contrast, the [highlight curve](#hdr-highlight-curve), how much full-screen bright scenes dim down, and color richness. |
 | **Filters** | Sharpening and smooth color blends. Lower **Grain Tolerance** keeps film grain intact; higher smooths through it. **Animate Pattern** refreshes the smoothing and subtle-grain patterns each frame so they stay invisible. |
-| **UI & Edges** | Your own [UI mask](#custom-ui-mask), the dimmed screen edges (how soft and wide they are), and the **Limit** (max brightness) they share. |
+| **UI & Edges** | Your own [UI mask](#custom-ui-mask), made for you by [Learn HUD](#learn-hud) or by hand, the dimmed screen edges (how soft and wide they are), and the **Limit** (max brightness) they share. |
 | **Analysis** | Split-screen SDR/HDR preview, inspection views, and live brightness and color meters. |
 | **Output & Shots** | **Output Dither (10-bit)** (subtle grain for smooth dark fades), **Frame Pacing**, and screenshot settings. |
 | **Diagnostics** | **Bypass HDR Conversion**, **Check Capture Path** (click **Stop** first), **Retry Shortcuts**, and live status details. |
@@ -94,6 +94,25 @@ Display Starters and **Defaults** go back to **PQ Quartic**.
 
 Bright menus, health bars, and chat boxes can glare or cause halos anywhere on screen, not just at the edges. A UI mask is a PNG picture that marks those spots so only they are held to a comfortable brightness.
 
+#### Learn HUD
+
+The easy way: the app watches what stays put on screen while you look around, and makes the mask for you.
+
+1. Start HDR on your game and open everything you want covered: action bars, minimap, chat, quest list, party frames.
+2. Open **Advanced → UI & Edges** and click **Learn HUD**.
+3. Click back into your game. After a short countdown, **look left, right, up, and down** for about 5 seconds. Use wide, steady sweeps in both directions: small wobbles can make a sharp horizon look like part of the HUD, and walking straight ahead isn't enough. In third-person games, swing the camera around your character. A place with plenty of scenery works better than a plain wall, a dark cave, or open sky.
+4. When the HUD turns cyan, go back to **UI & Edges** to check the result. **Click an area to remove it**, such as your character or a weapon that stays in the middle of the screen. Click again to bring it back. (Keyboard: **Tab** to the picture, **Left** / **Right** to choose, **Space** to switch.)
+5. Click **Save Mask** and wait a moment for it to finish. It is saved as `learned_hud_01.png` (then `02`, `03`, and so on) in the `masks` folder and used right away. Existing PNGs are never replaced. To keep using it next time, click **Save** to store it in your preset.
+
+**Something missing?** Show it on screen (target a monster, join a raid, open your bags), click **Add to Mask**, and look around again. New areas are added, and everything already covered stays covered.
+
+- **What it can't do:** nameplates, floating combat text, and markers that move through the 3D world aren't covered. A mask stays in one place, and those don't. Lower **Peak Brightness** or use the game's own nameplate settings for them. Windows that were closed while learning aren't covered either.
+- **Nothing changes until you save.** Before that, **Cancel** brings back the mask you had, **Retry** records again, and clean screenshots never show the cyan preview.
+- **"Not enough camera movement"** or **"Only sideways camera movement was seen"** means it couldn't tell the HUD from the scenery. Turn the camera further, in both directions.
+- It stops by itself if you stop HDR, switch games, or resize the window. Stopping HDR while a save is in progress leaves it running; keep the app open until saving finishes, and if it succeeds, the new mask is selected. It records only while you use it and adds no work during normal play.
+
+#### Make One by Hand
+
 1. Take a screenshot of the game at the resolution you play in, and paint over it in any image editor: **white** where the UI should be limited, **black** everywhere else. Gray limits partly, so soft gray borders blend in nicely.
 2. Save it as a PNG in the `masks` folder next to the app.
 3. Open **Advanced → UI & Edges**, click **Refresh**, and use `<` or `>` to pick it. It applies right away. **None** turns it off.
@@ -105,7 +124,7 @@ Good to know:
 - **Dark areas never change.** The mask only limits bright pixels, with the same smooth roll-off as **Dim Screen Edges**. The two work separately and share one **Limit**; where they overlap, the stronger one counts.
 - **Invert Mask** swaps black and white, for pictures where black marks the UI.
 - **Transparency counts as black.** For a mask you plan to invert, use a picture without transparency.
-- **The picture is stretched to fill the game window.** Use the same shape (such as 16:9), UI size, and layout as your game, and make a new mask if you move UI around.
+- **The picture is stretched to fill the game window.** Use the same shape (such as 16:9), UI size, and layout as your game, and make or learn a new mask if you move UI around.
 - **File rules:** names use up to 48 plain letters, numbers, spaces, `_`, or `-`, followed by `.png`. No spaces at the start or end, and no names Windows reserves (`CON`, `NUL`, and so on). Up to 32 MB and 8192 pixels per side. Animated PNGs, shortcuts, and links are refused. The list shows the first 256 files.
 - **Edited the picture?** Click **Refresh**. If a file is missing or damaged, HDR simply continues without the mask and the page tells you why.
 - **With one monitor,** the overlay is hidden while you're in the settings window. Click your game to see the result.
@@ -149,7 +168,7 @@ Screenshots are saved as HDR PNGs in `screenshots\` next to the app and never ov
 - **Game isn't listed or won't start:** Make sure it isn't minimized, switch to Borderless Windowed or Windowed mode, turn off any "always on top" option, and try running the game without Administrator rights.
 - **Will it always catch other HDR features left on?** No. It catches many cases, but dark HDR scenes can look like SDR and RTX HDR detection isn't available on every system — turn other HDR options off yourself.
 - **Yellow border around the game:** Windows can draw a capture border. The app asks Windows to hide it where allowed, though some systems (especially older Windows builds) still show it.
-- **My UI mask doesn't line up:** Turn on **Mask Overlay** and compare. The mask must match the shape of the game window and the UI size it was made with.
+- **My UI mask doesn't line up:** Turn on **Mask Overlay** and compare. The mask must match the shape of the game window and the UI size it was made with. If you changed either, use **Learn HUD** again.
 - **Input lag or G-SYNC / FreeSync:** Neither has been formally measured yet, so test it in your own games before competitive play.
 
 ---
@@ -186,6 +205,7 @@ python -B .\verify_itm.py
 - **HDR conflict checks:** On supported NVIDIA setups, queries driver status for active RTX HDR alongside a GPU pixel guard that watches captured frames for out-of-range or invalid pixels. On AMD, Intel, or unsupported drivers, HDR still runs and **Diagnostics** notes that the driver check is unavailable. Detected conflicts pause output until **Retry** (or **Resume SDR** if a live driver check stops mid-session).
 - **Screenshots & presets:** Saves standard HDR PNGs with an embedded HDR color profile (`Before` renders the same captured frame at Normal White without HDR expansion). Compact mode scales in linear light to stay under 10 MB; Lossless keeps full-resolution 16-bit output. Captures require a real `screenshots\` folder (links and junctions are refused) and enforce a queue memory cap; stopping cancels uncopied frames while already-copied ones finish saving. Presets are saved as version 4 JSON (versions 1 to 3 still load, but older app versions cannot open version 4), reject invalid settings such as **Limit** above **Peak Brightness**, and fall back to factory defaults if your `Default` is missing or unreadable.
 - **UI masks:** A preset stores only the PNG's file name and the invert switch, so copy the PNG along when you share one. PNGs are read on a background thread from a plain `masks\` folder (links, junctions, and hard links are refused), turned into one 8-bit coverage value per pixel (Rec. 709 weights times opacity, with no color management), and applied before the live meters measure the picture.
+- **Learn HUD:** While recording, the unfiltered capture is reduced to quarter-size brightness about 15 times a second and copied back without ever waiting for the GPU. A picture is used only after the HDR conflict check has passed it. Pictures count only if the scenery really moved (not just flashed, faded, or cut), and movement is needed in both directions. An edge belongs to the HUD if it keeps its place and direction in most pictures of at least three of four parts of the recording. Outlines are then closed and filled, so changing cooldowns, health bars, and minimaps are covered whole. All of this runs on a background thread, the recorded pictures are released as soon as they have been analyzed, and only the finished mask is ever written to disk.
 - **Not yet verified on real hardware:** Automated tests use small synthetic windows on an SDR display and do not verify real panel brightness, local dimming, or how much a UI mask reduces halos, fullscreen 4K HDR presentation or VRR behavior, end-to-end game latency, Windows capture-border hiding on every OS build, or live game input and cursor behavior.
 
 For exact Win32, DirectX, shader, and PNG details, see the source in `src/`.
@@ -199,7 +219,7 @@ For exact Win32, DirectX, shader, and PNG details, see the source in `src/`.
 | `src/` | C++20 application and test source |
 | `shaders.hlsl` | Runtime GPU shaders |
 | `presets/Default.json` | Shipped default preset |
-| `masks/` | Your UI mask PNGs (created on first launch, never shipped) |
+| `masks/` | Your UI mask PNGs, including learned ones (created on first launch, never shipped) |
 | `build.ps1` | Build script |
 | `verify_itm.py` | Automated verifier (Python standard library only) |
 | `THIRD_PARTY_NOTICES.txt` | Third-party credits and licenses |

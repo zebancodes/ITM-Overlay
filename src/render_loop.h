@@ -9,6 +9,8 @@
 
 namespace wgc_itm {
 
+class LearnHudWorker;
+
 // Session peaks folded from every completed analysis readback of the current reset epoch.
 struct SessionPeaks {
     float maxCll = 0.0f;
@@ -65,7 +67,8 @@ struct RenderDeviceBundle {
 
 class RenderLoop {
 public:
-    explicit RenderLoop(std::shared_ptr<AppSharedState> shared, ScreenshotWorker* shots = nullptr);
+    explicit RenderLoop(std::shared_ptr<AppSharedState> shared, ScreenshotWorker* shots = nullptr,
+                        LearnHudWorker* learn = nullptr);
     ~RenderLoop();
     RenderLoop(const RenderLoop&) = delete;
     RenderLoop& operator=(const RenderLoop&) = delete;
@@ -121,6 +124,12 @@ private:
     void DrainAnalysis(bool block) noexcept;
     void UpdateAnalysisHud(double nowMs);
     void ReportMask(uint64_t contentId, bool uploadFailed) noexcept;
+    void PollLearn();
+    void ReleaseLearn() noexcept; // everything sampling holds here, on the GPU and off it
+    void DropUnsafeLearn() noexcept; // the same, and counts the samples nothing has proven to be SDR
+    bool LearnSampleDue() const;
+    void NoteLearnFrame(const PipelineRunResult& r); // after a frame that was to be sampled
+    void PublishLearnReport();
     void SampleMaskProbe();
     bool CreatePresenter(const GeometryCommand& geom, bool wantTearing, HRESULT& outHr, std::wstring& outErr);
     void CountPresenterFailure();
@@ -236,7 +245,18 @@ private:
     std::vector<AnalysisSample> samples_;
     float effectiveHudPeak_ = 1207.0f;
 
+    // Learn HUD: the recording being sampled, 0 almost always.
+    LearnHudWorker* learn_ = nullptr;
+    uint64_t learnRun_ = 0;
+    bool learnFailed_ = false;
+    double learnDueRelSec_ = -1.0; // source time from which the next sample may be taken
+    std::vector<uint16_t> learnTexels_;
+    LearnRenderReport learnReport_{};  // of learnRun_; published whenever it changes
+    uint64_t learnUnsafeBase_ = 0;     // GpuPipeline::LearnUnsafeDrops() already counted
+
     AppSharedState::MaskProbeSample maskProbe_{}; // --selftest: the frame about to be presented
+
+    friend struct RenderLoopProbe; // --selftest
 };
 
 } // namespace wgc_itm

@@ -17,6 +17,8 @@ struct PipelineRunResult {
     uint64_t committedShotSeq = 0;
     bool analysisRan = false;
     uint32_t executedFlags = 0;
+    bool learnQueued = false;    // Learn HUD: this frame was sampled
+    bool learnFailed = false;    // Learn HUD: no resources; the frame itself is fine
 };
 
 enum class ShotPoll : uint32_t { Idle = 0, Pending = 1, Ready = 2, Failed = 3 };
@@ -65,6 +67,9 @@ struct FrameRunParams {
     uint32_t analysisEpoch = 0;
     uint64_t maskContentId = 0; // the mask this frame's settings were published with
     bool maskOverlay = false;
+    uint64_t draftContentId = 0; // Learn HUD draft to draw instead of that mask; 0 = none
+    bool draftOverlay = false;
+    bool captureLearn = false;   // sample this frame's unfiltered luma for Learn HUD
 };
 
 // Shader view after the saved DebugMode values: the temporary cyan mask view (VIEW_MASK).
@@ -94,6 +99,22 @@ public:
     uint64_t MaskUploads() const { return maskUploads_; }
     uint64_t DrawnMaskId() const { return drawnMaskId_; } // content the last frame was masked with; 0 = none
     const MaskLeaf& ResidentMaskLeaf() const { return residentLeaf_; }
+    // The Learn HUD draft, kept beside the selected mask so that leaving the review needs no reload.
+    void SyncDraft(const MaskFrameState& mask);
+    uint64_t DraftUploads() const { return draftUploads_; }
+    uint64_t DrawnDraftId() const { return drawnDraftId_; }
+
+    // Learn HUD samples: quarter-size min / mean / max luma of the unfiltered source. Resources exist only
+    // between the first FrameRunParams::captureLearn and ReleaseLearn(). Never waits for the GPU. A sample is
+    // handed out only once the safety result of its own frame, or of a later one, is known to be SDR.
+    // False: nothing is ready yet. `out` receives w * h RGBA16F texels, oldest sample first.
+    bool PollLearn(std::vector<uint16_t>& out, uint32_t& w, uint32_t& h);
+    void ReleaseLearn() noexcept;
+    bool HasLearnResources() const { return learnTex_ != nullptr; }
+    uint64_t LearnDispatchCount() const { return learnDispatchCount_; }
+    uint32_t LearnPending() const { return static_cast<uint32_t>(std::count(std::begin(learnPending_), std::end(learnPending_), true)); }
+    uint64_t LearnUnsafeDrops() const { return learnUnsafeDrops_; } // samples thrown away because nothing proved them to be SDR
+    static constexpr int kLearnRing = 3;
 
     // Safety latch polling, independent of drawing. FlushSafety() blocks for the latest frame.
     SafetyReadResult PollStateStaging(bool flushIfPending = false);
@@ -117,6 +138,7 @@ public:
     void TestFailNextMetricsAlloc() { testFailMetricsAlloc_ = 1; }
     void TestFailNextMaskTexture(bool fail = true) { testFailMaskTexture_ = fail ? 1 : 0; }
     void TestFailNextMaskView() { testFailMaskView_ = 1; }
+    void TestFailNextLearnAlloc(bool fail = true) { testFailLearnAlloc_ = fail ? 1 : 0; }
     void TestFailMaskFallback() { testFailMaskFallback_ = true; } // before Init
     void TestForgeMaskInvert(bool forge) { testForgeMaskInvert_ = forge; } // invert bit without an active mask
     bool TestMaskSlotUnbound() const;
@@ -183,6 +205,8 @@ private:
     void CountFailure(bool injected = false) noexcept;
     bool CollectAnalysisSlot(int slot, bool block);
     void DrainStateRing(bool flushIfPending);
+    void NoteSafetyState(const StateRecord& rec, uint64_t seq) noexcept; // a state that was read back
+    void DropLearnSamples() noexcept;
     void LatchReadFailure(uint64_t generation, uint64_t submission) noexcept;
     void ReleaseAnalysisResources() noexcept;
     void PollQueries();
@@ -191,6 +215,8 @@ private:
     bool EnsureHansResources(std::wstring& outErr);
     void ReleaseHansResources() noexcept;
     bool RunHansPasses(ID3D11ShaderResourceView* filteredSrv);
+    bool EnsureLearnResources();
+    bool QueueLearnSample(); // call while texA_ still holds the unfiltered picture
     bool EnsureFinalTargets(bool needComposite, std::wstring& outErr);
     void DrawPresent(ID3D11RenderTargetView* rtv, ID3D11ShaderResourceView* filtered, int stateIdx);
     void DrawComposite(ID3D11RenderTargetView* rtv, ID3D11ShaderResourceView* filtered, int stateIdx);
@@ -200,6 +226,7 @@ private:
     void ReleaseMask() noexcept;
     bool VerifyMaskBindings(ID3DBlob* blob, const wchar_t* shader, std::wstring& outErr) const;
     bool CheckMemoryBudget(uint32_t w, uint32_t h, std::wstring& outErr) const;
+    bool FitsVideoMemory(uint64_t needed) const;
 
     ComPtr<ID3D11Device> device_;
     ComPtr<ID3D11DeviceContext> ctx_;
@@ -248,6 +275,11 @@ private:
     uint64_t maskUploads_ = 0;
     uint64_t drawnMaskId_ = 0;
     ID3D11ShaderResourceView* frameMaskSrv_ = nullptr; // what every draw of the current frame binds at t10
+    ComPtr<ID3D11Texture2D> draftTex_;
+    ComPtr<ID3D11ShaderResourceView> draftSrv_;
+    uint64_t draftId_ = 0; // last draft tried, successful or not
+    uint64_t draftUploads_ = 0;
+    uint64_t drawnDraftId_ = 0;
     int testFailMaskTexture_ = 0;
     int testFailMaskView_ = 0;
     bool testFailMaskFallback_ = false;
@@ -265,6 +297,16 @@ private:
     ComPtr<ID3D11Texture2D> hansOutTex_;
     ComPtr<ID3D11ShaderResourceView> hansOutSrv_;
     ComPtr<ID3D11UnorderedAccessView> hansOutUav_;
+
+    // Learn HUD sampling target and readback ring
+    ComPtr<ID3D11Texture2D> learnTex_;
+    ComPtr<ID3D11UnorderedAccessView> learnUav_;
+    ComPtr<ID3D11Texture2D> learnStage_[kLearnRing];
+    bool learnPending_[kLearnRing]{};
+    uint64_t learnGen_[kLearnRing]{}, learnSubmission_[kLearnRing]{}, learnSubmitSeq_[kLearnRing]{}; // the frame it shows
+    int learnWrite_ = 0, learnRead_ = 0;
+    uint64_t learnDispatchCount_ = 0, learnUnsafeDrops_ = 0;
+    int testFailLearnAlloc_ = 0;
 
     // Lazily created analysis / screenshot resources
     ComPtr<ID3D11Texture2D> texFinal_;
@@ -327,6 +369,10 @@ private:
     bool hasReadState_ = false;
     StateRecord lastReadState_{};
     bool carriedBypass_ = false;
+    // By submitCounter_, since the state buffer was last reset. The bypass bit never clears by itself, so a
+    // safe frame also vouches for every one before it.
+    uint64_t validatedSafeSeq_ = 0;
+    uint64_t failedSafetySeq_ = 0;
     bool hasRendered_ = false;
     bool stateCopyMissed_ = false;
 

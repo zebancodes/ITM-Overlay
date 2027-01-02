@@ -59,6 +59,15 @@ MaskStatus DecodeMaskPng(IWICImagingFactory* factory, const std::vector<uint8_t>
 bool RunMaskRequest(const std::wstring& masksDir, const MaskRequest& req, IWICImagingFactory* factory,
                     const MaskCancel& cancelled, MaskResult& out) noexcept;
 
+// 8-bit grayscale PNG of the coverage, accepted by the two checks above. Throws std::bad_alloc.
+bool EncodeMaskPng(IWICImagingFactory* factory, const DecodedMask& mask, std::vector<uint8_t>& outPng);
+// Writes learned_hud_NN.png into a plain masks folder under a number nobody uses yet. Nothing that
+// already exists is ever replaced, and on any failure nothing is left behind. Ready: saved as `outLeaf`.
+// The last look at `cancelled` and the rename happen under `commitMutex`: whoever cancels while holding it
+// knows that the file either exists already or never will.
+MaskStatus SaveLearnedMask(const std::wstring& masksDir, const DecodedMask& mask, const MaskCancel& cancelled,
+                           MaskLeaf& outLeaf, FileIdentity* outIdentity = nullptr, std::mutex* commitMutex = nullptr) noexcept;
+
 // Fault injection and observation for --selftest (never set in production).
 struct MaskTestHooks {
     static std::atomic<uint32_t> failComInit;
@@ -71,6 +80,9 @@ struct MaskTestHooks {
     static std::atomic<void (*)()> afterFileRead;         // before the final stability check
     static std::atomic<uint32_t> changeTimeAfterRead;     // the stability check sees another write time
     static std::atomic<HANDLE> workerBarrier;             // the worker waits here before each request
+    static std::atomic<uint32_t> failSaveFlush;
+    static std::atomic<uint32_t> failSaveDispose;         // the first way of removing a failed file does not work
+    static std::atomic<void (*)(const wchar_t* dest)> beforeSaveRename; // never called with the commit mutex held
 };
 
 // One request being served, one queued, one completion. All folder, file and codec work for UI

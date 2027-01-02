@@ -1,6 +1,7 @@
 #include "studio.h"
 #include "display.h"
 #include "profiles.h"
+#include "hud_learner.h"
 #include "resource.h"
 
 #include <winrt/base.h>
@@ -279,19 +280,32 @@ bool ControlStudio::CommandForClick(UiControlId id, HostCommand& out) {
 }
 
 ControlStudio::MaskIntent ControlStudio::MaskIntentOf(const UiStatusSnapshot& st) {
-    return { st.maskCatalog ? st.maskCatalog->serial : 0, st.settings.uiMaskFile, st.maskContentId };
+    return { st.maskCatalog ? st.maskCatalog->serial : 0, st.settings.uiMaskFile, st.maskContentId, st.settings.invertMask,
+             st.learn.session, st.learn.state, st.learn.saving, st.learn.included, -1 };
 }
 
 bool ControlStudio::MaskIntentHolds(UiControlId id, const MaskIntent& pressed, const UiStatusSnapshot& fresh) {
     const MaskIntent now = MaskIntentOf(fresh);
     const bool sameFile = now.catalogSerial == pressed.catalogSerial && now.leaf == pressed.leaf;
+    const bool sameLearn = now.learnSession == pressed.learnSession && now.learnState == pressed.learnState;
     switch (id) {
+    case UiControlId::BtnLearnHud:
+    case UiControlId::BtnLearnRetry:
+    case UiControlId::LearnRegionMap:
+        return sameLearn;
+    case UiControlId::BtnLearnAdd:
+        return sameLearn && sameFile && now.contentId == pressed.contentId && now.invertMask == pressed.invertMask;
+    case UiControlId::BtnLearnSave:
+        return sameLearn && now.learnIncluded == pressed.learnIncluded;
+    case UiControlId::BtnLearnCancel: // a result that arrived in between has not been seen yet
+        return now.learnSession == pressed.learnSession && now.learnSaving == pressed.learnSaving &&
+               (now.learnState == LearnHudState::Review) == (pressed.learnState == LearnHudState::Review);
     case UiControlId::BtnMaskPrev:
     case UiControlId::BtnMaskNext:
     case UiControlId::ChkInvertMask:
-        return sameFile;
+        return sameFile && !LearnHudBusy(now.learnState);
     case UiControlId::ChkMaskOverlay:
-        return sameFile && now.contentId == pressed.contentId;
+        return sameFile && !LearnHudBusy(now.learnState) && now.contentId == pressed.contentId;
     default:
         return true; // Refresh always acts on the latest selection
     }
@@ -324,6 +338,42 @@ bool ControlStudio::MaskCommandForClick(UiControlId id, const UiStatusSnapshot& 
         if (!st.maskOverlay) return false;
         c.type = HostCommandType::ToggleMaskOverlay;
         c.flag = true; // only turn off
+        break;
+    default:
+        return false;
+    }
+    out = c;
+    return true;
+}
+
+bool ControlStudio::LearnCommandForClick(UiControlId id, const UiStatusSnapshot& st, int region, HostCommand& out) {
+    HostCommand c{};
+    c.learnSession = st.learn.session;
+    switch (id) {
+    case UiControlId::BtnLearnHud:
+    case UiControlId::BtnLearnAdd:
+        c.type = HostCommandType::StartLearnHud;
+        c.flag = id == UiControlId::BtnLearnAdd;
+        if (c.flag) {
+            c.expectedMaskLeaf = st.settings.uiMaskFile;
+            c.expectedMaskContentId = st.maskContentId;
+            c.expectedMaskInvert = st.settings.invertMask;
+        }
+        break;
+    case UiControlId::BtnLearnCancel:
+        c.type = HostCommandType::CancelLearnHud;
+        break;
+    case UiControlId::BtnLearnRetry:
+        c.type = HostCommandType::RetryLearnHud;
+        break;
+    case UiControlId::BtnLearnSave:
+        c.type = HostCommandType::SaveLearnHud;
+        c.learnIncluded = st.learn.included;
+        break;
+    case UiControlId::LearnRegionMap:
+        if (!st.learn.draft || region < 0 || static_cast<size_t>(region) >= st.learn.draft->regions.size()) return false;
+        c.type = HostCommandType::ToggleLearnRegion;
+        c.learnRegion = static_cast<uint32_t>(region);
         break;
     default:
         return false;
@@ -717,6 +767,21 @@ bool ControlStudio::CycleFocusedMask(int dir) {
     return true;
 }
 
+bool ControlStudio::CycleLearnRegion(int dir) {
+    if (focusedId_ != UiControlId::LearnRegionMap) return false;
+    UiStatusSnapshot st{};
+    {
+        std::lock_guard<std::mutex> lock(shared_->mutex);
+        st.learn = shared_->uiStatus.learn;
+    }
+    if (!st.learn.draft || st.learn.draft->regions.empty()) return false; // focus can outlive the review
+    const auto n = static_cast<uint32_t>(st.learn.draft->regions.size());
+    view_.learnRegion = (std::min(view_.learnRegion, n - 1) + (dir < 0 ? n - 1 : 1)) % n;
+    lastInputWasKeyboard_ = true;
+    dirty_ = true;
+    return true;
+}
+
 void ControlStudio::MoveFocus(int dir) {
     lastInputWasKeyboard_ = true;
     const UiControlId next = UiRenderer::NextFocus(ui_.Items(), focusedId_, dir);
@@ -822,6 +887,15 @@ void ControlStudio::HandleControlClick(UiControlId id, const PressedGesture* ges
 
     // Before the generic commands: an Invert edit must name its file, and Diagnostic View first leaves Mask Overlay.
     HostCommand edit{};
+    const int learnRegion = gesture ? gesture->mask.learnRegion
+        : st.learn.draft ? static_cast<int>(std::min<size_t>(view_.learnRegion, st.learn.draft->regions.size() - 1)) : -1;
+    if (LearnCommandForClick(id, st, learnRegion, edit)) {
+        if (id == UiControlId::BtnLearnHud || id == UiControlId::BtnLearnAdd) view_.learnRegion = 0;
+        if (id == UiControlId::LearnRegionMap) view_.learnRegion = static_cast<uint32_t>(learnRegion);
+        SendCmd(std::move(edit));
+        dirty_ = true;
+        return;
+    }
     if (MaskCommandForClick(id, st, edit) || CommandForClick(id, edit)) {
         SendCmd(std::move(edit));
         dirty_ = true;
@@ -1229,6 +1303,7 @@ LRESULT CALLBACK ControlStudio::WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
                 g.shotDrawerOpen = self->view_.shotOptionsOpen;
                 g.attached = st.hasAttachedTarget;
                 g.mask = MaskIntentOf(st);
+                if (item.kind == UiControlKind::RegionMap) g.mask.learnRegion = UiRenderer::LearnRegionAt(item, st.learn, x, y);
                 self->pressedId_ = id;
                 self->pressedRect_ = item.rect;
                 self->pressedGesture_ = g;
@@ -1270,7 +1345,16 @@ LRESULT CALLBACK ControlStudio::WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             // followed by fresh snapshot/gesture intent validation in HandleControlClick.
             UiControlItem item{};
             const UiControlId hitNow = self->ui_.HitTest(x, y, &item);
-            if (hitNow == pid && item.enabled) {
+            bool sameSpot = hitNow == pid && item.enabled;
+            if (sameSpot && item.kind == UiControlKind::RegionMap) {
+                UiStatusSnapshot st{};
+                {
+                    std::lock_guard<std::mutex> lock(self->shared_->mutex);
+                    st.learn = self->shared_->uiStatus.learn;
+                }
+                sameSpot = g.mask.learnRegion >= 0 && UiRenderer::LearnRegionAt(item, st.learn, x, y) == g.mask.learnRegion;
+            }
+            if (sameSpot) {
                 self->HandleControlClick(pid, &g);
             }
             return 0;
@@ -1345,6 +1429,7 @@ LRESULT CALLBACK ControlStudio::WndProc(HWND h, UINT m, WPARAM w, LPARAM l) {
             return 0;
         }
         if ((w == VK_LEFT || w == VK_RIGHT) && self->CycleFocusedMask(w == VK_LEFT ? -1 : 1)) return 0;
+        if ((w == VK_LEFT || w == VK_RIGHT) && self->CycleLearnRegion(w == VK_LEFT ? -1 : 1)) return 0;
         if (w == VK_LEFT) {
             self->StepFocusedSlider(shift ? -1 : -4, false, false);
             return 0;

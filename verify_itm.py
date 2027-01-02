@@ -27,7 +27,7 @@ C3 = 18.6875
 
 # Versioned row manifest: every listed check must be present exactly once, pass, report the trusted
 # limit below, carry an "actual" in the required domain, and satisfy independent compound predicates.
-MANIFEST_VERSION = 14
+MANIFEST_VERSION = 15
 
 
 def _rows(rule: tuple[str, float, float], names: str) -> dict[str, tuple[str, float, float]]:
@@ -70,7 +70,8 @@ SELFTEST_RULES: dict[str, tuple[str, float, float]] = {
         hans_local_highlights_and_margin_order specular_blowout_and_dither_black_exact
         display_starters_oled_miniled_and_presets_v3
         ui_mask_decode_and_containment ui_mask_gpu_rolloff ui_mask_preview_and_shots ui_mask_preset_v4
-        ui_mask_live_repaint renofx_itm_curve_and_gamut"""),
+        ui_mask_live_repaint renofx_itm_curve_and_gamut
+        hud_learner_algorithm_and_gates hud_learner_io_and_live_pipeline"""),
     **_rows(ZERO, """
         recover8_all_levels_trunc_and_rne alpha0_not_fatal_p0_2 native_safety_one_pixel_no_latch
         native_safety_thresh_minus_1_no_latch rcas_243_protection_all_axes deband_flat_exact_and_grain_gate_zero
@@ -131,6 +132,8 @@ COMPOUND_METRIC_TESTS = (
         "ui_mask_preset_v4",
         "ui_mask_live_repaint",
         "renofx_itm_curve_and_gamut",
+        "hud_learner_algorithm_and_gates",
+        "hud_learner_io_and_live_pipeline",
         "smoke_helper_footprint",
         "smoke_helper_resized_footprint",
         "smoke_split_preview",
@@ -586,6 +589,19 @@ def validate_compound_metrics(name: str, row: dict) -> str | None:
             return "renofx_color_range_ignored"
         return None
 
+    if name in LEARN_EXACT_METRICS:
+        exact, measured = LEARN_EXACT_METRICS[name], LEARN_MEASURED_RANGES[name]
+        m = row.get("metrics")
+        if not isinstance(m, dict) or set(m.keys()) != set(exact) | set(measured):
+            return "metrics_schema"
+        for key, want in exact.items():
+            if not (is_u32(m[key]) and m[key] == want):
+                return f"learn_{key}"
+        for key, (lo, hi, lo_allowed) in measured.items():
+            if not is_finite_number(m[key]) or not (lo < m[key] <= hi or (lo_allowed and m[key] == lo)):
+                return f"learn_{key}"
+        return None
+
     if name in MASK_EXACT_METRICS:
         exact = MASK_EXACT_METRICS[name]
         measured = MASK_MEASURED_KEYS[name]
@@ -773,15 +789,36 @@ MASK_MEASURED_KEYS: dict[str, tuple[str, ...]] = {
 }
 
 
+# Learn HUD rows: one accepted value, or (lowest, highest, lowest itself allowed). A time, a rate or a storage
+# error of exactly zero was never measured; a share of wrongly masked scenery may well be zero.
+LEARN_EXACT_METRICS: dict[str, dict[str, int]] = {
+    "hud_learner_algorithm_and_gates": {
+        "samples": 60, "excludedMax": 0, "keptMin": 255, "mergeDiff": 0, "stillRefused": 1, "flashRefused": 1,
+        "fadeRefused": 1, "cutRefused": 1, "sidewaysAdvice": 1, "verticalAdvice": 1, "recovered": 1},
+    "hud_learner_io_and_live_pipeline": {
+        "saved": 2, "refused": 6, "leftovers": 0, "roundTripDiff": 0, "pngDepth": 8, "pngColor": 0, "idleDispatches": 0,
+        "ringDepth": 3, "outputDiff": 0, "cleanShotDiff": 0, "guarded": 2, "aborts": 7, "settingsTouched": 0,
+        "filesBeforeSave": 0, "frameCb": 224},
+}
+LEARN_MEASURED_RANGES: dict[str, dict[str, tuple[float, float, bool]]] = {
+    "hud_learner_algorithm_and_gates": {
+        "brightRecall": (0.90, 1.0, True), "glassRecall": (0.90, 1.0, True), "textRecall": (0.90, 1.0, True),
+        "changingRecall": (0.95, 1.0, True), "worldFalse": (0.0, 0.03, True), "gentleFalse": (0.0, 0.03, True),
+        "gentleRecall": (0.90, 1.0, True), "rebuildMs": (0.0, 20.0, False)},
+    "hud_learner_io_and_live_pipeline": {"tapMaxErr": (0.0, 0.001, False), "samplesPerSecond": (5.0, 15.5, False)},
+}
+
+
 # Rows that get every one-change forgery below, in the synthetic runs and in the real log.
 FORGED_ROWS: dict[str, tuple[frozenset[str], frozenset[str]]] = {
     **{name: (frozenset(exact), frozenset(MASK_MEASURED_KEYS[name])) for name, exact in MASK_EXACT_METRICS.items()},
     "renofx_itm_curve_and_gamut": (frozenset(RENOFX_EXACT), frozenset(RENOFX_KEYS - set(RENOFX_EXACT))),
+    **{name: (frozenset(exact), frozenset(LEARN_MEASURED_RANGES[name])) for name, exact in LEARN_EXACT_METRICS.items()},
 }
 
 
 def row_forgeries(row: dict) -> list[tuple[str, dict]]:
-    """One-change forgeries of a valid UI mask or RenoFX ITM row. Every one of them must be rejected."""
+    """One-change forgeries of a valid UI mask, RenoFX ITM or Learn HUD row. Every one of them must be rejected."""
     name, good = row["test"], row["metrics"]
     out: list[tuple[str, dict]] = []
 
@@ -831,6 +868,20 @@ def row_forgeries(row: dict) -> list[tuple[str, dict]]:
             ("blue_p3_too_bright", "blueP3Nits", RENOFX_NITS["blue2020Nits"]), ("one_out_of_gamut", "oogCount", 1),
             ("grid_not_covered", "samples", 4896), ("local_highlights_ignored", "hansLocalOk", 0),
             ("mask_ignored", "maskOk", 0), ("preset_broken", "presetOk", 0)],
+        "hud_learner_algorithm_and_gates": [
+            ("hud_missed", "brightRecall", 0.899), ("glass_missed", "glassRecall", 0.5), ("letters_missed", "textRecall", 0.0),
+            ("recall_over_one", "brightRecall", 1.01), ("interior_hollow", "changingRecall", 0.19), ("scenery_masked", "worldFalse", 0.031),
+            ("passing_edge_masked", "gentleFalse", 0.23), ("timid_sweep_useless", "gentleRecall", 0.89), ("still_camera_learned", "stillRefused", 0),
+            ("flash_learned", "flashRefused", 0), ("fade_learned", "fadeRefused", 0), ("cut_learned", "cutRefused", 0),
+            ("one_direction_enough", "sidewaysAdvice", 0), ("removed_area_kept", "excludedMax", 255), ("letters_gray", "keptMin", 254),
+            ("old_mask_lost", "mergeDiff", 1), ("rebuild_slow", "rebuildMs", 20.5), ("rebuild_unmeasured", "rebuildMs", 0.0)],
+        "hud_learner_io_and_live_pipeline": [
+            ("temp_file_left", "leftovers", 1), ("junction_followed", "refused", 5), ("bytes_changed", "roundTripDiff", 1),
+            ("rgb_png", "pngColor", 2), ("cost_while_idle", "idleDispatches", 1), ("sampling_changes_picture", "outputDiff", 1),
+            ("draft_in_clean_shot", "cleanShotDiff", 36864), ("app_folder_used", "guarded", 1), ("abort_kept_memory", "aborts", 6),
+            ("draft_became_setting", "settingsTouched", 1), ("saved_before_review", "filesBeforeSave", 1), ("constants_grew", "frameCb", 240),
+            ("filtered_source", "tapMaxErr", 0.02), ("tap_unmeasured", "tapMaxErr", 0.0), ("sampled_every_frame", "samplesPerSecond", 60.0),
+            ("never_sampled", "samplesPerSecond", 0.0)],
     }
     for label, key, value in targeted[name]:
         with_metric(label, key, value)
@@ -1100,6 +1151,10 @@ def _default_metrics(name: str, actual) -> dict | None:
                 "v1Loaded": 1, "v2Loaded": 1, "v3RoundTrip": 1, "badRejected": 11}
     if name == "renofx_itm_curve_and_gamut":
         return {"neutralMaxErr": 0.59, "belowStartDelta": 0.0, "colorMaxErr": 0.62, **RENOFX_NITS, **RENOFX_EXACT}
+    if name in LEARN_EXACT_METRICS:
+        typical = {"brightRecall": 0.99, "glassRecall": 0.98, "textRecall": 0.97, "changingRecall": 1.0, "worldFalse": 0.001,
+                   "gentleFalse": 0.0, "gentleRecall": 1.0, "rebuildMs": 3.5, "tapMaxErr": 0.0005, "samplesPerSecond": 14.9}
+        return {**LEARN_EXACT_METRICS[name], **{k: typical[k] for k in LEARN_MEASURED_RANGES[name]}}
     if name in MASK_EXACT_METRICS:
         m: dict = dict(MASK_EXACT_METRICS[name])
         if name == "ui_mask_gpu_rolloff":
@@ -1357,25 +1412,29 @@ def negative_harness_fixtures() -> list[str]:
 
     if validate_run(0, render(good + info), SELFTEST_RULES):
         wrong.append("complete_selftest_rejected")
-    if len(SELFTEST_RULES) != 105 or len(good) != 105 or len(SMOKE_RULES) != 18:
+    if len(SELFTEST_RULES) != 107 or len(good) != 107 or len(SMOKE_RULES) != 18:
         wrong.append("manifest_size")
     if validate_run(0, render(smoke_good), SMOKE_RULES):
         wrong.append("complete_smoke_rejected")
     good_ctl = render([fail_row] + good + info, failed=1)
     if validate_failure_control(1, good_ctl):
         wrong.append("valid_negctl_rejected")
-    if json.loads(good_ctl.splitlines()[-1])["run"] != 106:
+    if json.loads(good_ctl.splitlines()[-1])["run"] != 108:
         wrong.append("negctl_size")
 
-    # UI mask and RenoFX ITM rows, one change at a time, in a normal run and in the deliberate-failure run.
+    # UI mask, RenoFX ITM and Learn HUD rows, one change at a time, in a normal run and in the deliberate-failure run.
     by_name = {r["test"]: r for r in good}
+    v14 = [r for r in good_with_info if r["test"] not in LEARN_EXACT_METRICS]
     v13 = [dict(r, actual=208, limit=208) if r["test"] == "shader_compile_and_abi_reflection" else r
-           for r in good_with_info if r["test"] != "renofx_itm_curve_and_gamut"]
+           for r in v14 if r["test"] != "renofx_itm_curve_and_gamut"]
     v12 = [r for r in v13 if r["test"] not in MASK_EXACT_METRICS]
     mask_cases = [("v12_log", v12, None), ("v12_summary", good_with_info, 99),
                   ("v13_log", v13, None), ("v13_summary", good_with_info, 104),
                   ("v13_row_missing", [r for r in good_with_info if r["test"] != "renofx_itm_curve_and_gamut"], None),
-                  ("v13_constant_buffer", v13 + [by_name["renofx_itm_curve_and_gamut"]], None)]
+                  ("v13_constant_buffer", v13 + [by_name["renofx_itm_curve_and_gamut"]], None),
+                  ("v14_log", v14, None), ("v14_summary", good_with_info, 105), ("v14_padded", v14, 107)]
+    for name in LEARN_EXACT_METRICS:
+        mask_cases.append((f"v14_plus_{name}", v14 + [by_name[name]], None))
     for name in FORGED_ROWS:
         rest = [r for r in good_with_info if r["test"] != name]
         mask_cases.append((f"{name}_omitted", rest, None))
@@ -1913,7 +1972,7 @@ def main() -> int:
     rc_bad_smoke, _, _ = run_cmd([str(EXE), "--smoke-ms", "100"], timeout_s=15)
     record("invalid_smoke_range_exit_2", rc_bad_smoke == 2, f"rc={rc_bad_smoke}")
 
-    rc_fail, out_fail, _ = run_cmd([str(EXE), "--selftest-fail-fixture"], timeout_s=180)
+    rc_fail, out_fail, _ = run_cmd([str(EXE), "--selftest-fail-fixture"], timeout_s=300)
     ctl_problems = validate_failure_control(rc_fail, out_fail)
     rows_fail, sum_fail = parse_jsonl(out_fail)
     record(
@@ -1927,9 +1986,9 @@ def main() -> int:
             if row.get("status") in {"fail", "skip"} and row.get("test") != "deliberate_failure_fixture":
                 print(f"  fail_control: {row.get('test')} {row.get('status')} {row.get('detail', '')}")
 
-    rc1, out1, _ = run_cmd([str(EXE), "--selftest"], timeout_s=180)
+    rc1, out1, _ = run_cmd([str(EXE), "--selftest"], timeout_s=300)
     rows1, sum1 = parse_jsonl(out1)
-    rc2, out2, _ = run_cmd([str(EXE), "--selftest"], timeout_s=180)
+    rc2, out2, _ = run_cmd([str(EXE), "--selftest"], timeout_s=300)
     rows2, sum2 = parse_jsonl(out2)
 
     run1_ok = not validate_run(rc1, out1, SELFTEST_RULES)
@@ -1941,7 +2000,7 @@ def main() -> int:
 
     forged, zeroed = forged_real_log_problems(rc1, out1, SELFTEST_RULES) if run1_ok else (["run1_invalid"], 0)
     record("forged_real_log_mutations_rejected", not forged,
-           f"duplicate keys, stripped actual/limit/metrics, zeroed actual ({zeroed} rows one by one), UI mask and RenoFX ITM rows"
+           f"duplicate keys, stripped actual/limit/metrics, zeroed actual ({zeroed} rows one by one), UI mask, RenoFX ITM and Learn HUD rows"
            if not forged else ",".join(forged[:6]))
 
     if rows1 and rows2 and sum1 is not None and sum2 is not None:

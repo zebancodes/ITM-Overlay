@@ -1,5 +1,6 @@
 #include "render_loop.h"
 #include "display.h"
+#include "hud_learner.h"
 
 #include <winrt/base.h>
 #include <DirectXPackedVector.h>
@@ -39,8 +40,8 @@ void FoldAnalysisSamples(const std::vector<AnalysisSample>& samples, uint32_t ep
     }
 }
 
-RenderLoop::RenderLoop(std::shared_ptr<AppSharedState> shared, ScreenshotWorker* shots)
-    : shared_(std::move(shared)), shots_(shots) {
+RenderLoop::RenderLoop(std::shared_ptr<AppSharedState> shared, ScreenshotWorker* shots, LearnHudWorker* learn)
+    : shared_(std::move(shared)), shots_(shots), learn_(learn) {
     try {
         samples_.reserve(GpuPipeline::kAnalysisBacklogCap);
     } catch (const std::bad_alloc&) {}
@@ -179,6 +180,8 @@ void RenderLoop::TearDownGpuObjects(bool keepDevice) noexcept {
     }
     shotReservation_.Release();
     lastHudText_.clear();
+    if (attachmentBypassLatched_ || safety_.unresolved) DropUnsafeLearn();
+    else ReleaseLearn();
     pipeline_.Shutdown();
     presenter_.Shutdown(gpuDev_.ctx.Get());
     hasRawFrame_ = false;
@@ -219,6 +222,7 @@ bool RenderLoop::PostHost(UINT msg, WPARAM wp, LPARAM lp) {
 // Delivery is recorded only when the post succeeded, so a failed post is retried.
 void RenderLoop::LatchBypass() {
     attachmentBypassLatched_ = true;
+    DropUnsafeLearn();
     stability_.Break();
     if (activeGen_ != 0 && bypassReportedGen_ != activeGen_) {
         if (PostHost(kMsgHostRenderAck, static_cast<WPARAM>(activeGen_), 5 /* native HDR latched */)) {
@@ -233,6 +237,7 @@ void RenderLoop::MarkSafetyUnresolved(uint64_t failedSub) {
     stability_.Break();
     const uint64_t sub = (failedSub != 0) ? failedSub : submissionSerial_;
     if (safety_.MarkFailed(sub)) unresolvedNotifiedGen_ = 0; // only a later frame resolves it
+    if (learnRun_ != 0) DropUnsafeLearn();
     if (!waitingFirstValidFrame_) {
         waitingFirstValidFrame_ = true;
         primingStartMs_ = QpcNowMs();
@@ -361,7 +366,8 @@ void RenderLoop::UpdateAnalysisHud(double nowMs) {
     HudData d{};
     d.curve = lastSettings_.toneCurve;
     d.view = lastSettings_.preview;
-    d.maskOverlay = lastMask_.overlay && lastMask_.pixels && !pipeline_.MaskUploadFailed();
+    d.maskOverlay = lastMask_.draftPixels ? lastMask_.draftOverlay
+                                          : lastMask_.overlay && lastMask_.pixels && !pipeline_.MaskUploadFailed();
     d.peakNits = effectiveHudPeak_;
     d.paperNits = lastSettings_.paperWhiteNits;
     d.sessionMaxCll = peaks_.maxCll;
@@ -394,10 +400,79 @@ void RenderLoop::ReportMask(uint64_t contentId, bool uploadFailed) noexcept {
     shared_->maskRender = { contentId, maskDeviceSerial_, uploadFailed, shared_->maskRender.changes + 1 };
 }
 
+void RenderLoop::ReleaseLearn() noexcept {
+    pipeline_.ReleaseLearn();
+    std::vector<uint16_t>().swap(learnTexels_); // assigning an empty one would keep the memory
+    shared_->testLearnResources.store(learnTexels_.capacity() != 0, std::memory_order_release);
+}
+
+// Every safety stop comes through here, so no sample is lost without being counted and none is counted twice.
+void RenderLoop::DropUnsafeLearn() noexcept {
+    if (learnRun_ == 0) {
+        ReleaseLearn();
+        return;
+    }
+    const uint64_t drops = pipeline_.LearnUnsafeDrops();
+    const uint32_t lost = pipeline_.LearnPending() + static_cast<uint32_t>(drops - learnUnsafeBase_);
+    if (lost == 0 && !pipeline_.HasLearnResources()) return;
+    learnReport_.unsafeDropped += lost;
+    learnUnsafeBase_ = drops;
+    ReleaseLearn();
+    try {
+        std::lock_guard<std::mutex> lock(shared_->mutex);
+        shared_->learnRender = learnReport_;
+    } catch (...) {}
+}
+
+// Hands finished samples to the analysis thread. Copies memory at most; never waits for the GPU or for that thread.
+void RenderLoop::PollLearn() {
+    if (learnRun_ == 0 || !pipeline_.HasLearnResources()) return;
+    if (attachmentBypassLatched_ || safety_.unresolved) { // nothing it holds is known to be SDR
+        DropUnsafeLearn();
+        return;
+    }
+    const uint32_t mapped = learnReport_.mapped;
+    uint32_t w = 0, h = 0;
+    while (pipeline_.PollLearn(learnTexels_, w, h)) {
+        ++learnReport_.mapped;
+        bool queueFull = false;
+        if (learn_ && learn_->Submit(learnRun_, std::move(learnTexels_), w, h, &queueFull)) {
+            ++learnReport_.submitted;
+            shared_->testLearnSamples.fetch_add(1, std::memory_order_relaxed);
+        }
+        learnReport_.queueFull += queueFull ? 1 : 0;
+        learnTexels_ = learn_ ? learn_->TakeBuffer() : std::vector<uint16_t>{};
+    }
+    if (learnReport_.mapped != mapped || pipeline_.LearnUnsafeDrops() != learnUnsafeBase_) PublishLearnReport();
+}
+
+void RenderLoop::NoteLearnFrame(const PipelineRunResult& r) {
+    ++learnReport_.eligible;
+    if (r.learnQueued) ++learnReport_.queued;
+    else if (!r.learnFailed && pipeline_.LearnPending() == GpuPipeline::kLearnRing) ++learnReport_.ringFull;
+    learnReport_.failed = learnReport_.failed || r.learnFailed;
+    PublishLearnReport();
+}
+
+void RenderLoop::PublishLearnReport() {
+    const uint64_t drops = pipeline_.LearnUnsafeDrops();
+    learnReport_.unsafeDropped += static_cast<uint32_t>(drops - learnUnsafeBase_);
+    learnUnsafeBase_ = drops;
+    std::lock_guard<std::mutex> lock(shared_->mutex);
+    shared_->learnRender = learnReport_;
+}
+
+// Paced by the capture's own timestamps, so neither a fast game nor a repaint adds samples.
+bool RenderLoop::LearnSampleDue() const {
+    return learnRun_ != 0 && learn_ && !learnFailed_ && pendingFrameFresh_ && !attachmentBypassLatched_ && !safety_.unresolved &&
+           hasLastSourceRel_ && lastSourceRelSec_ >= learnDueRelSec_;
+}
+
 // --selftest: reads two pixels of the finished frame. Published only once that frame is presented.
 void RenderLoop::SampleMaskProbe() {
     maskProbe_ = {};
     maskProbe_.contentId = pipeline_.DrawnMaskId();
+    maskProbe_.draftId = pipeline_.DrawnDraftId();
     maskProbe_.revision = lastMask_.revision;
     maskProbe_.settingsVersion = lastSettingsVersion_;
     maskProbe_.leafMatches = maskProbe_.contentId == 0 || pipeline_.ResidentMaskLeaf() == lastSettings_.uiMaskFile;
@@ -599,8 +674,10 @@ void RenderLoop::Run() {
         uint64_t settingsVer = 0;
         MaskFrameState mask;
         bool maskChanged = false;
+        uint64_t learnRun = 0;
         {
             std::lock_guard<std::mutex> lock(shared_->mutex);
+            learnRun = shared_->learnRun;
             geom = shared_->latestGeom;
             settings = shared_->settings;
             settingsVer = shared_->settingsVersion;
@@ -612,6 +689,20 @@ void RenderLoop::Run() {
             lastMask_ = std::move(mask);
             lastHudMs_ = 0.0;
             if (hasRawFrame_) pendingSettingsRepaint_ = true;
+        }
+
+        if (learnRun != learnRun_) {
+            // A recording that ended gives back everything it used, whatever ended it.
+            learnRun_ = learnRun;
+            learnFailed_ = false;
+            learnDueRelSec_ = -1.0;
+            ReleaseLearn();
+            if (learnRun_ != 0) { // otherwise the numbers of the last one stay where they are
+                learnReport_ = {};
+                learnReport_.run = learnRun_;
+                learnUnsafeBase_ = pipeline_.LearnUnsafeDrops();
+                PublishLearnReport();
+            }
         }
 
         // Only an explicit new AttachTarget clears the safety latches, the recovery debt and
@@ -684,6 +775,7 @@ void RenderLoop::Run() {
         if (pipeline_.IsInitialized()) {
             PollScreenshot(false);
             UpdateAnalysisHud(QpcNowMs());
+            PollLearn();
         }
 
         // Screenshot requests are bound to one attachment and generation.
@@ -1111,7 +1203,9 @@ void RenderLoop::Run() {
         const bool uploaded = pipeline_.MaskUploads() != uploadsBefore;
         if (uploaded) shared_->testMaskUploads.fetch_add(1, std::memory_order_relaxed);
         ReportMask(lastMask_.pixels ? lastMask_.contentId : 0, pipeline_.MaskUploadFailed());
-        if (uploaded) {
+        const uint64_t draftsBefore = pipeline_.DraftUploads();
+        pipeline_.SyncDraft(lastMask_);
+        if (uploaded || pipeline_.DraftUploads() != draftsBefore) {
             // A large upload takes time. If anything changed meanwhile, start over with the latest state.
             std::lock_guard<std::mutex> lock(shared_->mutex);
             if (shared_->settingsVersion != lastSettingsVersion_ || shared_->maskFrame.revision != lastMask_.revision) {
@@ -1138,6 +1232,10 @@ void RenderLoop::Run() {
         fp.analysisEpoch = analysisEpoch_;
         fp.maskContentId = lastMask_.contentId;
         fp.maskOverlay = lastMask_.overlay;
+        fp.draftContentId = lastMask_.draftPixels ? lastMask_.draftContentId : 0;
+        fp.draftOverlay = lastMask_.draftOverlay;
+        fp.captureLearn = LearnSampleDue();
+        if (fp.captureLearn) pipeline_.TestFailNextLearnAlloc(shared_->testInjectLearnAllocFail.load(std::memory_order_acquire) != 0);
         fp.safetyGeneration = activeGen_;
         fp.safetySubmission = ++submissionSerial_;
 
@@ -1178,6 +1276,13 @@ void RenderLoop::Run() {
             continue;
         }
         if (!runRes.error.empty()) NoteError(runRes.error);
+        if (runRes.learnQueued) {
+            learnDueRelSec_ = NextLearnSampleAt(lastSourceRelSec_);
+            shared_->testLearnResources.store(true, std::memory_order_release);
+        } else if (runRes.learnFailed) {
+            learnFailed_ = true; // tried once; the picture itself is unaffected
+        }
+        if (fp.captureLearn) NoteLearnFrame(runRes);
 
         // Temporal adaptation advances exactly once per new captured frame, never on retries.
         pendingFrameFresh_ = false;

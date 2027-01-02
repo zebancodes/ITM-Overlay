@@ -82,6 +82,7 @@ try {
         'src\telemetry.cpp',
         'src\profiles.cpp',
         'src\ui_mask.cpp',
+        'src\hud_learner.cpp',
         'src\render_loop.cpp',
         'src\overlay.cpp',
         'src\ui_renderer.cpp',

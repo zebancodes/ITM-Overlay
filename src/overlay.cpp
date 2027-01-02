@@ -19,6 +19,7 @@ bool SameRect(const RECT& a, const RECT& b) {
 }
 
 constexpr wchar_t kNoPresetsFolder[] = L"The presets folder is not available.";
+constexpr wchar_t kLearnStopped[] = L"Learn HUD stopped because HDR was stopped. Your mask has not changed.";
 
 std::wstring StripStatePrefix(const std::wstring& reason) {
     static constexpr const wchar_t* kPrefixes[] = {
@@ -329,9 +330,9 @@ void OverlayHost::ExecuteCommand(const HostCommand& cmd) {
         RequestVerifyTransport();
         break;
     case HostCommandType::EditSetting:
-        // A queued Invert click belongs to the file it was made for.
+        // A queued Invert click belongs to the file it was made for, and does nothing while a HUD is being learned.
         if (cmd.field == SettingField::InvertMask &&
-            (cmd.expectedMaskLeaf.empty() || !(cmd.expectedMaskLeaf == CurrentSettings().uiMaskFile))) break;
+            (LearnHudBusy(learn_.state) || cmd.expectedMaskLeaf.empty() || !(cmd.expectedMaskLeaf == CurrentSettings().uiMaskFile))) break;
         EditSetting(cmd.field, cmd.op, cmd.value);
         break;
     case HostCommandType::CaptureScreenshot:
@@ -366,6 +367,22 @@ void OverlayHost::ExecuteCommand(const HostCommand& cmd) {
         break;
     case HostCommandType::ToggleMaskOverlay:
         ToggleMaskOverlay(cmd.expectedMaskLeaf, cmd.expectedMaskContentId, cmd.flag);
+        break;
+    case HostCommandType::StartLearnHud:
+        if (cmd.learnSession != learn_.session) break; // another recording came and went since the click
+        StartLearnHud(cmd.flag, &cmd);
+        break;
+    case HostCommandType::CancelLearnHud:
+        CancelLearnHud(cmd.learnSession);
+        break;
+    case HostCommandType::ToggleLearnRegion:
+        ToggleLearnRegion(cmd.learnSession, cmd.learnRegion);
+        break;
+    case HostCommandType::SaveLearnHud:
+        SaveLearnHud(cmd.learnSession, cmd.learnIncluded);
+        break;
+    case HostCommandType::RetryLearnHud:
+        RetryLearnHud(cmd.learnSession);
         break;
     }
 }
@@ -768,7 +785,7 @@ bool OverlayHost::Init(bool registerHotkeys) {
         return false;
     }
 
-    renderLoop_ = std::make_unique<RenderLoop>(shared_, screenshotWorker_.get());
+    renderLoop_ = std::make_unique<RenderLoop>(shared_, screenshotWorker_.get(), &learnWorker_);
     if (!renderLoop_->Start()) {
         shared_->errorCount.fetch_add(1, std::memory_order_relaxed);
         return false;
@@ -802,6 +819,7 @@ void OverlayHost::Shutdown() noexcept {
     UnregisterConfiguredHotkeys();
     ++maskRequestSerial_; // nothing still in flight can be adopted
     if (maskWorker_) maskWorker_->SignalStop();
+    learnWorker_.SignalStop();
 
     if (renderLoop_) {
         renderLoop_->SignalStop();
@@ -824,6 +842,7 @@ void OverlayHost::Shutdown() noexcept {
         JoinWithMessagePump(maskWorker_->ThreadHandle(), INFINITE);
         maskWorker_.reset();
     }
+    JoinWithMessagePump(learnWorker_.ThreadHandle(), INFINITE);
 
     if (overlayHwnd_ && IsWindow(overlayHwnd_)) {
         DestroyWindow(overlayHwnd_);
@@ -1233,7 +1252,10 @@ bool OverlayHost::StartHdrTarget(HWND targetHwnd, bool allowSdrForSmoke,
     }
 
     HideOverlayImmediate();
-    if (switchedTarget) ClearMaskOverlay(); // it was lined up on another window
+    if (switchedTarget) { // both were lined up on another window
+        ClearMaskOverlay();
+        ReleaseHeldLearnDraft();
+    }
     shared_->panicFlag.store(false, std::memory_order_release);
     shared_->verifyTransportRequest.store(false, std::memory_order_release);
     if (shared_->panicEvent) ResetEvent(shared_->panicEvent);
@@ -1381,7 +1403,10 @@ bool OverlayHost::AttachTarget(HWND targetHwnd, bool allowSdrForSmoke) {
     if (!sameTarget && !allowSdrForSmoke) {
         sourceAckSdr_ = false;
     }
-    if (target_.valid && !sameTarget) ClearMaskOverlay(); // it was lined up on another window
+    if (target_.valid && !sameTarget) { // both were lined up on another window
+        ClearMaskOverlay();
+        ReleaseHeldLearnDraft();
+    }
 
     // Hide first, then clear any stale alpha-0 state, so a re-attach never flashes opaque.
     HideOverlayImmediate();
@@ -1438,6 +1463,8 @@ void OverlayHost::DetachTarget(const std::wstring& reason) {
     CancelShotRequests(L"Screenshot cancelled: stopped");
     HideOverlayImmediate();
     ClearMaskOverlay(); // the file and its data are kept
+    ReleaseHeldLearnDraft(); // after a save nothing is being learned any more, so AbortLearn would not do it
+    if (learnAttachId_ != 0) AbortLearn(kLearnStopped);
     const uint64_t none = 0;
     AdvanceGeneration(&none);
     target_ = {};
@@ -1484,6 +1511,7 @@ void OverlayHost::PanicHideAndDetach() {
         const uint64_t epoch = shared_->panicEpoch.fetch_add(1, std::memory_order_acq_rel) + 1;
         std::erase_if(shared_->cmdQueue, [epoch](const HostCommand& c) { return c.panicEpoch < epoch; });
     }
+    AbortLearn(kLearnStopped); // also one that is still waiting for a window
     shared_->verifyTransportRequest.store(false, std::memory_order_release);
     shared_->panicFlag.store(true, std::memory_order_release);
     if (shared_->panicEvent) SetEvent(shared_->panicEvent);
@@ -1670,21 +1698,22 @@ void OverlayHost::ApplySettings(const Settings& s, bool replacesBaseline, uint32
     PushUiSnapshot();
 }
 
+std::wstring OverlayHost::MasksDir() const {
+    {
+        std::lock_guard<std::mutex> lock(shared_->mutex);
+        if (!shared_->enableMaskIo) return {};
+        if (!shared_->testMasksDir.empty()) return shared_->testMasksDir;
+        if (!shared_->maskAppFolderIo) return {}; // a test without its own folder
+    }
+    const std::wstring exeDir = GetExeDirectory();
+    return exeDir.empty() ? std::wstring{} : exeDir + L"masks";
+}
+
 bool OverlayHost::EnsureMaskWorker() {
     if (maskWorker_ && maskWorker_->ThreadHandle() &&
         WaitForSingleObject(maskWorker_->ThreadHandle(), 0) == WAIT_TIMEOUT) return true;
-    std::wstring dir;
-    {
-        std::lock_guard<std::mutex> lock(shared_->mutex);
-        if (!shared_->enableMaskIo) return false;
-        dir = shared_->testMasksDir;
-        if (dir.empty()) {
-            if (!shared_->maskAppFolderIo) return false; // a test without its own folder
-            const std::wstring exeDir = GetExeDirectory();
-            if (exeDir.empty()) return false;
-            dir = exeDir + L"masks";
-        }
-    }
+    std::wstring dir = MasksDir();
+    if (dir.empty()) return false;
     maskWorker_ = std::make_unique<MaskWorker>(std::move(dir));
     if (maskWorker_->Start()) return true;
     maskWorker_.reset();
@@ -1693,6 +1722,7 @@ bool OverlayHost::EnsureMaskWorker() {
 
 void OverlayHost::RequestMask(const MaskLeaf& leaf, bool createFolder) {
     ++maskRequestSerial_;
+    if (learnHoldDraft_ && learnHoldMaskSerial_ != 0 && maskRequestSerial_ != learnHoldMaskSerial_) ReleaseHeldLearnDraft();
     if (EnsureMaskWorker() && maskWorker_->Submit({ maskRequestSerial_, leaf, createFolder || !maskScanned_ })) return;
     // Without file access (every host that did not ask for it) a selected file is simply unavailable.
     maskRefreshing_ = false;
@@ -1782,12 +1812,380 @@ void OverlayHost::PollMask() {
         }
         changed = true;
     }
+    // The name may have been selected before the save, so an older status says nothing about this request.
+    if (learnHoldDraft_ &&
+        (maskRequestSerial_ != learnHoldMaskSerial_ || (maskStatus_ != MaskStatus::Loading && !maskRefreshing_))) {
+        ReleaseHeldLearnDraft();
+    }
     if (changed) PushUiSnapshot();
+}
+
+// ============================================================================
+// Learn HUD
+// ============================================================================
+// Says what was seen most, never why: the numbers cannot tell a camera that was too fast from an effect.
+const wchar_t* LearnFailureText(LearnFailure f, const LearnProgress& counts, double timedOutSec) {
+    if (f == LearnFailure::NoMotion) {
+        if (static_cast<double>(counts.seen) < 5.0 * timedOutSec) {
+            return L"Too few new pictures arrived. Keep the game visible and running smoothly while you look around, then try again.";
+        }
+        const uint64_t compared = static_cast<uint64_t>(counts.accepted) + counts.tooSimilar + counts.noDetail + counts.notCamera;
+        auto most = [compared](uint32_t n) { return compared != 0 && static_cast<uint64_t>(n) * 100 >= compared * 60; };
+        if (most(counts.noDetail)) return L"The picture was too dark or too plain to follow. Go to a brighter, more detailed area, then try again.";
+        if (most(counts.tooSimilar)) return L"The picture hardly moved. Look around in a wider sweep across detailed scenery, then try again.";
+        if (most(counts.notCamera)) return L"The camera movement was hard to follow. Turn smoothly and steadily, away from effects and menus, then try again.";
+    }
+    switch (f) {
+    case LearnFailure::NoMotion:     return L"Not enough camera movement. Look left, right, up and down in a detailed place, then try again.";
+    case LearnFailure::SidewaysOnly: return L"Only sideways camera movement was seen. Look up and down too, then try again.";
+    case LearnFailure::VerticalOnly: return L"Only up and down camera movement was seen. Look left and right too, then try again.";
+    case LearnFailure::NothingFound: return L"No fixed HUD was found. Make sure it is visible while you look around, then try again.";
+    case LearnFailure::TooMuch:      return L"Most of the picture stood still. Turn the camera further, then try again.";
+    case LearnFailure::NoMemory:     return L"Not enough memory to learn the HUD. Close other apps, then try again.";
+    default:                         return L"Learn HUD stopped. Try again.";
+    }
+}
+
+namespace {
+
+std::wstring LearnSaveText(MaskStatus s, bool canRetry) {
+    std::wstring text = L"Not saved: ";
+    switch (s) {
+    case MaskStatus::Unsafe:   text += L"the masks folder is a link. Use a plain folder"; break;
+    case MaskStatus::NoMemory: text += L"out of memory. Close other apps"; break;
+    case MaskStatus::TooLarge: text += L"the masks folder holds too many files. Move some out"; break;
+    default:                   text += L"the masks folder could not be written. Check it"; break;
+    }
+    return text + (canRetry ? L", then click Save Mask again." : L", then click Learn HUD again.");
+}
+
+} // namespace
+
+void OverlayHost::PublishDraft(MaskPixels pixels, bool overlay) {
+    MaskPixels displaced; // released after the lock
+    {
+        std::lock_guard<std::mutex> lock(shared_->mutex);
+        MaskFrameState& m = shared_->maskFrame;
+        if (!pixels && !m.draftPixels) return;
+        displaced = std::move(m.draftPixels);
+        m.draftPixels = std::move(pixels);
+        m.draftContentId = m.draftPixels ? ++learnDraftSerial_ : 0;
+        m.draftOverlay = m.draftPixels && overlay;
+        ++m.revision;
+    }
+    if (shared_->renderCmdEvent) SetEvent(shared_->renderCmdEvent);
+}
+
+void OverlayHost::ReleaseHeldLearnDraft() {
+    if (!learnHoldDraft_ && learnHoldMaskSerial_ == 0) return;
+    learnHoldDraft_ = false;
+    learnHoldMaskSerial_ = 0;
+    PublishDraft(nullptr, false);
+}
+
+void OverlayHost::StopLearnSampling() {
+    {
+        std::lock_guard<std::mutex> lock(shared_->mutex);
+        if (shared_->learnRun == 0) return;
+        shared_->learnRun = 0;
+    }
+    if (shared_->renderCmdEvent) SetEvent(shared_->renderCmdEvent); // gives the graphics memory back now
+}
+
+void OverlayHost::EndLearn(LearnHudState state, const wchar_t* message) {
+    const uint64_t session = learn_.session;
+    StopLearnSampling();
+    learnWorker_.Cancel();
+    learnRun_ = 0;
+    learnRebuilds_ = 0;
+    learnAbortAfterSave_ = false;
+    learnBase_.reset();
+    learnTarget_ = {};
+    learnAttachId_ = 0;
+    learnW_ = learnH_ = 0;
+    learnBeganMs_ = learnTimedOutSec_ = 0.0;
+    learn_ = {};
+    learn_.session = session;
+    learn_.state = state;
+    if (message) learn_.message = message;
+    if (!learnHoldDraft_) {
+        learnHoldMaskSerial_ = 0;
+        PublishDraft(nullptr, false);
+    }
+    PushUiSnapshot();
+}
+
+void OverlayHost::AbortLearn(const wchar_t* message) {
+    if (!LearnHudBusy(learn_.state)) return;
+    if (!LearnSaving()) return EndLearn(LearnHudState::Failed, message);
+    learnAbortAfterSave_ = true;
+    PublishDraft(nullptr, false);
+}
+
+void OverlayHost::StartLearnHud(bool addToMask, const HostCommand* clicked) {
+    AssertOwnerThread();
+    if (LearnHudBusy(learn_.state)) return;
+    MaskPixels base;
+    bool invert = false;
+    if (addToMask) {
+        std::lock_guard<std::mutex> lock(shared_->mutex);
+        const MaskFrameState& m = shared_->maskFrame;
+        if (m.leaf.empty() || !m.pixels || maskStatus_ == MaskStatus::UploadFailed) return;
+        // Exactly the picture that was shown at the click, checked in the same step that takes it.
+        if (clicked && (!(clicked->expectedMaskLeaf == m.leaf) || clicked->expectedMaskContentId == 0 ||
+                        clicked->expectedMaskContentId != m.contentId ||
+                        clicked->expectedMaskInvert != shared_->settings.invertMask)) return;
+        base = m.pixels;
+        invert = shared_->settings.invertMask;
+    }
+    learnHoldDraft_ = false;
+    learnAbortAfterSave_ = false;
+    ++learnSessionSerial_;
+    EndLearn(LearnHudState::Idle, nullptr); // also clears the last message and any draft
+    learn_.session = learnSessionSerial_;
+    if (MasksDir().empty() || !learnWorker_.Start()) {
+        EndLearn(LearnHudState::Failed, L"The masks folder is not available, so a learned mask could not be saved.");
+        return;
+    }
+    learnBase_ = std::move(base);
+    learnBaseInvert_ = invert;
+    learn_.adding = addToMask;
+    learn_.state = LearnHudState::Armed;
+    if (target_.valid) {
+        learnTarget_ = target_;
+        learnAttachId_ = attachId_;
+    }
+    PushUiSnapshot();
+}
+
+void OverlayHost::CancelLearnHud(uint64_t session) {
+    AssertOwnerThread();
+    if (session == 0 || session != learn_.session || !LearnHudBusy(learn_.state) || LearnSaving()) return;
+    EndLearn(LearnHudState::Idle, nullptr);
+}
+
+void OverlayHost::RetryLearnHud(uint64_t session) {
+    AssertOwnerThread();
+    if (session == 0 || session != learn_.session || learn_.state != LearnHudState::Review) return;
+    // The same recording again, on top of the same mask even if another one was selected meanwhile.
+    const bool adding = learn_.adding;
+    MaskPixels base = learnBase_;
+    const bool invert = learnBaseInvert_;
+    EndLearn(LearnHudState::Idle, nullptr);
+    StartLearnHud(false);
+    if (learn_.state != LearnHudState::Armed) return;
+    learn_.adding = adding;
+    learnBase_ = std::move(base);
+    learnBaseInvert_ = invert;
+    PushUiSnapshot();
+}
+
+void OverlayHost::ToggleLearnRegion(uint64_t session, uint32_t region) {
+    AssertOwnerThread();
+    if (session == 0 || session != learn_.session || learn_.state != LearnHudState::Review || !learn_.draft ||
+        region >= learn_.draft->regions.size()) return;
+    learn_.included ^= 1ull << region;
+    learn_.message.clear();
+    ++learnRebuilds_;
+    learnWorker_.Rebuild(learnRun_, learn_.included);
+    PushUiSnapshot();
+}
+
+void OverlayHost::SaveLearnHud(uint64_t session, uint64_t included) {
+    AssertOwnerThread();
+    if (session == 0 || session != learn_.session || learn_.state != LearnHudState::Review || included != learn_.included ||
+        included == 0) return;
+    std::wstring dir = MasksDir();
+    if (dir.empty()) return;
+    learn_.state = LearnHudState::Processing;
+    learn_.saving = true;
+    learn_.message.clear();
+    learnWorker_.Save(learnRun_, included, std::move(dir));
+    PushUiSnapshot();
+}
+
+bool OverlayHost::LearnPictureLive() const {
+    if (state_ != OverlayState::Visible || !renderReadyForGen_ || !shared_->hostVisible.load(std::memory_order_acquire)) return false;
+    std::lock_guard<std::mutex> lock(shared_->mutex);
+    const RenderTelemetry& t = shared_->telemetry;
+    return t.generation == shared_->activeGeneration.load(std::memory_order_acquire) && !t.nativeBypassLatched &&
+           t.lastConsumedQpcMs > 0.0 && QpcNowMs() - t.lastConsumedQpcMs < 1000.0;
+}
+
+void OverlayHost::CheckLearnAborts() {
+    if (!LearnHudBusy(learn_.state)) return;
+    if (learnAttachId_ == 0) {
+        if (!target_.valid) return; // armed before HDR was started on anything
+        learnTarget_ = target_;
+        learnAttachId_ = attachId_;
+    }
+    if (!target_.valid) {
+        return AbortLearn(kLearnStopped);
+    }
+    const bool sameWindow = target_.hwnd == learnTarget_.hwnd && target_.pid == learnTarget_.pid && target_.tid == learnTarget_.tid;
+    if (attachId_ != learnAttachId_) {
+        // Restarting HDR on the same window before anything was recorded changes nothing.
+        if (!sameWindow || learn_.state != LearnHudState::Armed) {
+            return AbortLearn(L"Learn HUD stopped because HDR was restarted or moved to another window.");
+        }
+        learnAttachId_ = attachId_;
+    }
+    if (nativeLatch_ || conflictLatched_ || explicitNative_) {
+        return AbortLearn(L"Learn HUD stopped because HDR conversion was blocked. See the message at the top.");
+    }
+    if (recovering_ || faulted_) {
+        return AbortLearn(L"Learn HUD stopped because graphics restarted. Your mask has not changed. Try again.");
+    }
+    if (learnW_ != 0 && hasLastPushedGeom_ && lastPushedGeom_.valid &&
+        (lastPushedGeom_.width != learnW_ || lastPushedGeom_.height != learnH_)) {
+        return AbortLearn(L"Learn HUD stopped because the game window changed size. Try again at the size you play in.");
+    }
+}
+
+void OverlayHost::PollLearn(double nowMs) {
+    if (!LearnHudBusy(learn_.state)) return;
+    CheckLearnAborts();
+    if (!LearnHudBusy(learn_.state)) return;
+
+    const LearnHudStatus before = learn_;
+    learn_.hasTarget = target_.valid;
+    switch (learn_.state) {
+    case LearnHudState::Armed:
+        if (!LearnPictureLive()) break;
+        learnW_ = lastPushedGeom_.width;
+        learnH_ = lastPushedGeom_.height;
+        learn_.state = LearnHudState::Countdown;
+        {
+            const uint32_t test = shared_->testLearnCountdownMs.load(std::memory_order_acquire);
+            learnDeadlineMs_ = nowMs + (test ? test : kLearnCountdownMs);
+        }
+        learn_.countdownSec = static_cast<uint32_t>(std::ceil((learnDeadlineMs_ - nowMs) / 1000.0));
+        break;
+    case LearnHudState::Countdown:
+    case LearnHudState::Recording:
+        if (!LearnPictureLive() && (learn_.state == LearnHudState::Countdown || state_ != OverlayState::Visible)) {
+            // The game went out of view: start over when it is back. Parts of two sweeps are never mixed.
+            StopLearnSampling();
+            learnWorker_.Cancel();
+            learnRun_ = 0;
+            learnW_ = learnH_ = 0;
+            learn_.state = LearnHudState::Armed;
+            learn_.progressPercent = 0;
+            break;
+        }
+        if (learn_.state == LearnHudState::Countdown) {
+            learn_.countdownSec = static_cast<uint32_t>(std::max(1.0, std::ceil((learnDeadlineMs_ - nowMs) / 1000.0)));
+            if (nowMs < learnDeadlineMs_) break;
+            learnRun_ = ++learnRunSerial_;
+            learnWorker_.Begin(learnRun_, learnW_, learnH_, learnBase_, learnBaseInvert_);
+            {
+                std::lock_guard<std::mutex> lock(shared_->mutex);
+                shared_->learnRun = learnRun_;
+            }
+            const uint32_t test = shared_->testLearnTimeoutMs.load(std::memory_order_acquire);
+            learnDeadlineMs_ = nowMs + (test ? test : kLearnTimeoutMs);
+            learnBeganMs_ = nowMs;
+            learnTimedOutSec_ = 0.0;
+            learn_.state = LearnHudState::Recording;
+            learn_.progressPercent = 0;
+            learn_.needX = learn_.needY = true;
+            break;
+        }
+        {
+            bool noMemory = false;
+            {
+                std::lock_guard<std::mutex> lock(shared_->mutex);
+                noMemory = shared_->learnRender.failed && shared_->learnRender.run == learnRun_;
+            }
+            if (noMemory) {
+                AbortLearn(L"Not enough graphics memory to learn the HUD. HDR and your mask are unaffected.");
+                return;
+            }
+            const LearnProgress p = learnWorker_.ProgressOf(learnRun_);
+            learn_.progressPercent = static_cast<uint32_t>(p.Fraction() * 100.0f);
+            learn_.needX = !p.movedX;
+            learn_.needY = !p.movedY;
+            if (p.ready || nowMs >= learnDeadlineMs_) {
+                if (!p.ready) learnTimedOutSec_ = (nowMs - learnBeganMs_) / 1000.0;
+                StopLearnSampling();
+                learnWorker_.Finish(learnRun_);
+                learn_.state = LearnHudState::Processing;
+            }
+        }
+        break;
+    default:
+        break;
+    }
+
+    LearnEvent e;
+    while (learnWorker_.TryTake(e)) {
+        if (e.run != learnRun_ || learnRun_ == 0) continue;
+        switch (e.kind) {
+        case LearnEvent::Kind::Draft:
+            learn_.state = LearnHudState::Review;
+            learn_.draft = e.draft;
+            learn_.included = e.included;
+            learn_.coverage = e.coverage;
+            PublishDraft(std::move(e.pixels), true);
+            break;
+        case LearnEvent::Kind::Preview:
+            if (learnRebuilds_ > 0) --learnRebuilds_;
+            if (learnAbortAfterSave_) break;
+            if (learnRebuilds_ != 0 || e.included != learn_.included) break; // a later click is already on its way
+            learn_.coverage = e.coverage;
+            PublishDraft(std::move(e.pixels), true);
+            break;
+        case LearnEvent::Kind::Failed:
+            if (LearnSaving()) break; // a preview that failed; the save still answers for itself
+            EndLearn(LearnHudState::Failed, LearnFailureText(e.failure, e.progress, learnTimedOutSec_));
+            return;
+        case LearnEvent::Kind::SaveFailed:
+            if (learnAbortAfterSave_) { // there is no game left to review it on
+                EndLearn(LearnHudState::Failed, LearnSaveText(e.saveStatus, false).c_str());
+                return;
+            }
+            learn_.state = LearnHudState::Review; // the draft is still there
+            learn_.saving = false;
+            learn_.message = LearnSaveText(e.saveStatus, true);
+            break;
+        case LearnEvent::Kind::Saved: {
+            // From here on it is an ordinary mask, chosen the way the arrows would choose it. The draft
+            // stays on screen without its color until the file has been read back.
+            Settings s = CurrentSettings();
+            s.uiMaskFile = e.leaf;
+            s.invertMask = false;
+            {
+                std::lock_guard<std::mutex> lock(shared_->mutex);
+                if (shared_->maskFrame.draftPixels) {
+                    shared_->maskFrame.draftOverlay = false;
+                    ++shared_->maskFrame.revision;
+                }
+            }
+            learnHoldDraft_ = !learnAbortAfterSave_;
+            EndLearn(LearnHudState::Idle, nullptr);
+            ApplySettings(s, false, kMaskClearOverlay | kMaskReload); // the new file may have the name already selected
+            if (learnHoldDraft_) {
+                learnHoldMaskSerial_ = maskRequestSerial_;
+                if (maskStatus_ != MaskStatus::Loading && !maskRefreshing_) { // nothing is on its way
+                    learnHoldDraft_ = false;
+                    learnHoldMaskSerial_ = 0;
+                    PublishDraft(nullptr, false);
+                }
+            }
+            return;
+        }
+        }
+    }
+    if (learn_.state != before.state || learn_.progressPercent != before.progressPercent || learn_.countdownSec != before.countdownSec ||
+        learn_.needX != before.needX || learn_.needY != before.needY || learn_.hasTarget != before.hasTarget ||
+        learn_.coverage != before.coverage || learn_.message != before.message) {
+        PushUiSnapshot();
+    }
 }
 
 void OverlayHost::CycleMask(int step, uint64_t catalogSerial) {
     AssertOwnerThread();
-    if ((step != 1 && step != -1) || catalogSerial != maskCatalog_->serial) return;
+    if ((step != 1 && step != -1) || catalogSerial != maskCatalog_->serial || LearnHudBusy(learn_.state)) return;
     Settings s = CurrentSettings();
     const std::vector<MaskLeaf>& files = maskCatalog_->leaves;
     // Ring position 0 is None. The position always comes from the selected name.
@@ -1817,6 +2215,7 @@ void OverlayHost::RefreshMasks() {
 
 void OverlayHost::ToggleMaskOverlay(const MaskLeaf& expectedLeaf, uint64_t expectedContentId, bool onlyOff) {
     AssertOwnerThread();
+    if (!onlyOff && LearnHudBusy(learn_.state)) return; // queued before the recording began
     bool on = false;
     {
         std::lock_guard<std::mutex> lock(shared_->mutex);
@@ -2330,6 +2729,7 @@ void OverlayHost::Tick() {
     PollMask(); // also while detached or hidden
 
     double nowMs = QpcNowMs();
+    PollLearn(nowMs);
 
     // 5-second Focus foreground countdown
     if (countdownActive_) {
@@ -2583,6 +2983,7 @@ void OverlayHost::PushUiSnapshot() {
     snap.maskCatalog = maskCatalog_;
     snap.maskStatus = maskStatus_;
     snap.maskRefreshing = maskRefreshing_;
+    snap.learn = learn_;
 
     const double nowMs = QpcNowMs();
     {

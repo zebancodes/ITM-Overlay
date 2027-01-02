@@ -517,6 +517,17 @@ void GpuPipeline::SyncMask(const MaskFrameState& mask) {
     ++maskUploads_;
 }
 
+void GpuPipeline::SyncDraft(const MaskFrameState& mask) {
+    if (!initialized_ || mask.draftContentId == draftId_) return;
+    draftSrv_.Reset();
+    draftTex_.Reset();
+    draftId_ = mask.draftContentId;
+    if (draftId_ == 0 || !mask.draftPixels) return;
+    const DecodedMask& m = *mask.draftPixels;
+    if (!MaskDimensionsOk(m.width, m.height) || m.r8.size() != static_cast<size_t>(m.width) * m.height) return;
+    if (CreateMaskTexture(m.width, m.height, m.r8.data(), false, false, draftTex_, draftSrv_)) ++draftUploads_;
+}
+
 bool GpuPipeline::TestMaskSlotUnbound() const {
     if (!ctx_) return false;
     ComPtr<ID3D11ShaderResourceView> ps, cs;
@@ -533,10 +544,25 @@ void GpuPipeline::ReleaseHansResources() noexcept {
     hansH_ = 0;
 }
 
+void GpuPipeline::ReleaseLearn() noexcept {
+    learnUav_.Reset();
+    learnTex_.Reset();
+    for (int i = 0; i < kLearnRing; ++i) {
+        learnStage_[i].Reset();
+    }
+    DropLearnSamples();
+}
+
+void GpuPipeline::DropLearnSamples() noexcept {
+    for (bool& pending : learnPending_) pending = false;
+    learnWrite_ = learnRead_ = 0;
+}
+
 void GpuPipeline::ReleaseSizeDependent() noexcept {
     UnbindAll();
     AbortShot();
     ReleaseHansResources();
+    ReleaseLearn();
     srvFinal_.Reset();
     rtvFinal_.Reset();
     texFinal_.Reset();
@@ -586,6 +612,11 @@ void GpuPipeline::Shutdown() noexcept {
     maskFallbackSrv_.Reset();
     maskFallbackTex_.Reset();
     drawnMaskId_ = 0;
+    draftSrv_.Reset();
+    draftTex_.Reset();
+    draftId_ = 0;
+    drawnDraftId_ = 0;
+    testFailLearnAlloc_ = 0;
     testFailMaskTexture_ = 0;
     testFailMaskView_ = 0;
     testForgeMaskInvert_ = false;
@@ -657,6 +688,7 @@ void GpuPipeline::Shutdown() noexcept {
     submitCounter_ = 0;
     queryWriteIdx_ = 0;
     carriedBypass_ = false;
+    validatedSafeSeq_ = failedSafetySeq_ = 0;
 }
 
 bool GpuPipeline::CheckMemoryBudget(uint32_t w, uint32_t h, std::wstring& outErr) const {
@@ -667,7 +699,15 @@ bool GpuPipeline::CheckMemoryBudget(uint32_t w, uint32_t h, std::wstring& outErr
     }
     uint64_t hansSurface = 0;
     CheckedAllocSize(std::max(1u, (w + 3u) / 4u), std::max(1u, (h + 3u) / 4u), 8, kMaxImageSurfaceBytes, hansSurface);
-    uint64_t needed = oneSurface * 3ull + hansSurface * 3ull; // raw + A + B + optional 3x quarter-res HAnS
+    const uint64_t needed = oneSurface * 3ull + hansSurface * 3ull; // raw + A + B + optional 3x quarter-res HAnS
+    if (!FitsVideoMemory(needed)) {
+        outErr = L"Insufficient GPU memory budget";
+        return false;
+    }
+    return true;
+}
+
+bool GpuPipeline::FitsVideoMemory(uint64_t needed) const {
     ComPtr<IDXGIDevice> dxgiDev;
     if (SUCCEEDED(device_.As(&dxgiDev)) && dxgiDev) {
         ComPtr<IDXGIAdapter> ad;
@@ -678,10 +718,7 @@ bool GpuPipeline::CheckMemoryBudget(uint32_t w, uint32_t h, std::wstring& outErr
                 if (SUCCEEDED(ad3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &info))) {
                     if (info.Budget > 0 && (info.CurrentUsage + needed > info.Budget + 256ull * 1024ull * 1024ull)) {
                         // Also allow generous fallback cap check
-                        if (info.CurrentUsage + needed > kSoftVramBudgetBytes) {
-                            outErr = L"Insufficient GPU memory budget";
-                            return false;
-                        }
+                        if (info.CurrentUsage + needed > kSoftVramBudgetBytes) return false;
                     }
                 }
             }
@@ -710,6 +747,7 @@ bool GpuPipeline::EnsureTargetSize(uint32_t width, uint32_t height, std::wstring
         if (testFailSafetyReads_ || !ReadbackState(cur, true)) {
             if (hasRendered_) {
                 CountFailure(testFailSafetyReads_);
+                failedSafetySeq_ = submitCounter_;
                 LatchReadFailure(lastSubmittedGen_, lastSubmission_); // reported to the owner
             }
         } else if (cur.bypass != 0u) {
@@ -717,6 +755,7 @@ bool GpuPipeline::EnsureTargetSize(uint32_t width, uint32_t height, std::wstring
         }
     }
     carriedBypass_ = preserveBypass;
+    if (carriedBypass_) validatedSafeSeq_ = 0;
 
     ReleaseSizeDependent();
     if (!CheckMemoryBudget(width, height, outErr)) {
@@ -1022,6 +1061,12 @@ void GpuPipeline::LatchReadFailure(uint64_t generation, uint64_t submission) noe
     readFailurePending_ = true;
 }
 
+void GpuPipeline::NoteSafetyState(const StateRecord& rec, uint64_t seq) noexcept {
+    if (rec.bypass != 0u) carriedBypass_ = true;
+    if (carriedBypass_) validatedSafeSeq_ = 0;
+    else if (rec.valid > 0u) validatedSafeSeq_ = std::max(validatedSafeSeq_, seq);
+}
+
 // Reads completed slots. Failures are latched, never consumed here.
 void GpuPipeline::DrainStateRing(bool flushIfPending) {
     if (!ctx_) return;
@@ -1039,7 +1084,7 @@ void GpuPipeline::DrainStateRing(bool flushIfPending) {
             ctx_->Unmap(stateStage_[i].Get(), 0);
             const uint64_t seq = stateStageFrame_[i];
             stateStagePending_[i] = false;
-            if (rec.bypass != 0u) carriedBypass_ = true;
+            NoteSafetyState(rec, seq);
             if (!hasReadState_ || seq > lastReadStateFrame_) {
                 lastReadState_ = rec;
                 lastReadStateFrame_ = seq;
@@ -1050,6 +1095,7 @@ void GpuPipeline::DrainStateRing(bool flushIfPending) {
         } else if (hr != DXGI_ERROR_WAS_STILL_DRAWING) {
             stateStagePending_[i] = false;
             CountFailure(testFailSafetyReads_);
+            failedSafetySeq_ = std::max(failedSafetySeq_, stateStageFrame_[i]);
             LatchReadFailure(stateStageGen_[i], stateStageSubmission_[i]);
         } else {
             stillPending = true;
@@ -1084,6 +1130,7 @@ SafetyReadResult GpuPipeline::PollStateStaging(bool flushIfPending) {
 void GpuPipeline::QueueStateCopy(int bufIdx) {
     if (!stateStage_[stateStageWriteIdx_] || !stateBuf_[bufIdx]) {
         CountFailure();
+        failedSafetySeq_ = submitCounter_;
         LatchReadFailure(lastSubmittedGen_, lastSubmission_);
         stateCopyMissed_ = true;
         return;
@@ -1120,6 +1167,7 @@ SafetyReadResult GpuPipeline::FlushSafety() {
         StateRecord cur{};
         if (testFailSafetyReads_ || !ReadbackState(cur, true)) {
             CountFailure(testFailSafetyReads_);
+            failedSafetySeq_ = submitCounter_;
             out.failed = true;
             out.failedGeneration = lastSubmittedGen_;
             out.failedSubmission = lastSubmission_;
@@ -1129,7 +1177,7 @@ SafetyReadResult GpuPipeline::FlushSafety() {
             lastReadGen_ = lastSubmittedGen_;
             lastReadSubmission_ = lastSubmission_;
             hasReadState_ = true;
-            if (cur.bypass != 0u) carriedBypass_ = true;
+            NoteSafetyState(cur, submitCounter_);
             valid = cur.valid > 0u;
         }
     }
@@ -1371,6 +1419,96 @@ bool GpuPipeline::RunHansPasses(ID3D11ShaderResourceView* filteredSrv) {
         UnbindAll();
     }
     return true;
+}
+
+bool GpuPipeline::EnsureLearnResources() {
+    if (learnTex_) return true;
+    const uint32_t w = std::max(1u, (width_ + 3u) / 4u);
+    const uint32_t h = std::max(1u, (height_ + 3u) / 4u);
+    const bool injected = std::exchange(testFailLearnAlloc_, 0) != 0;
+    D3D11_TEXTURE2D_DESC td{};
+    td.Width = w; td.Height = h; td.MipLevels = 1; td.ArraySize = 1;
+    td.Format = DXGI_FORMAT_R16G16B16A16_FLOAT; td.SampleDesc.Count = 1;
+    td.Usage = D3D11_USAGE_DEFAULT;
+    td.BindFlags = D3D11_BIND_UNORDERED_ACCESS;
+    bool ok = !injected && FitsVideoMemory(static_cast<uint64_t>(w) * h * 8u * (1u + kLearnRing)) &&
+              SUCCEEDED(device_->CreateTexture2D(&td, nullptr, learnTex_.GetAddressOf())) &&
+              SUCCEEDED(device_->CreateUnorderedAccessView(learnTex_.Get(), nullptr, learnUav_.GetAddressOf()));
+    td.Usage = D3D11_USAGE_STAGING;
+    td.BindFlags = 0;
+    td.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+    for (auto& stage : learnStage_) ok = ok && SUCCEEDED(device_->CreateTexture2D(&td, nullptr, stage.GetAddressOf()));
+    if (!ok) {
+        ReleaseLearn();
+        CountFailure(injected);
+    }
+    return ok;
+}
+
+bool GpuPipeline::QueueLearnSample() {
+    if (learnPending_[learnWrite_]) return false; // all three copies are still on their way: skip this one
+    ID3D11ShaderResourceView* srvs[1] = { srvA_.Get() };
+    ID3D11UnorderedAccessView* uavs[1] = { learnUav_.Get() };
+    ctx_->CSSetShader(csHansDown_.Get(), nullptr, 0);
+    ctx_->CSSetShaderResources(1, 1, srvs);
+    ctx_->CSSetUnorderedAccessViews(7, 1, uavs, nullptr);
+    ctx_->Dispatch((std::max(1u, (width_ + 3u) / 4u) + 7u) / 8u, (std::max(1u, (height_ + 3u) / 4u) + 7u) / 8u, 1);
+    UnbindAll();
+    ctx_->CopyResource(learnStage_[learnWrite_].Get(), learnTex_.Get());
+    learnPending_[learnWrite_] = true;
+    learnGen_[learnWrite_] = lastSubmittedGen_;
+    learnSubmission_[learnWrite_] = lastSubmission_;
+    learnSubmitSeq_[learnWrite_] = submitCounter_;
+    learnWrite_ = (learnWrite_ + 1) % kLearnRing;
+    ++learnDispatchCount_;
+    return true;
+}
+
+bool GpuPipeline::PollLearn(std::vector<uint16_t>& out, uint32_t& w, uint32_t& h) {
+    if (!ctx_ || !learnPending_[learnRead_]) return false;
+    // The picture that turns out to be native HDR is sampled before anyone can know. It must not get out.
+    DrainStateRing(false);
+    if (carriedBypass_ || (hasReadState_ && lastReadState_.bypass != 0u)) {
+        learnUnsafeDrops_ += LearnPending();
+        DropLearnSamples();
+        return false;
+    }
+    while (learnPending_[learnRead_] && (failedSafetySeq_ >= learnSubmitSeq_[learnRead_] || learnGen_[learnRead_] != lastSubmittedGen_)) {
+        learnPending_[learnRead_] = false;
+        learnRead_ = (learnRead_ + 1) % kLearnRing;
+        ++learnUnsafeDrops_;
+    }
+    if (!learnPending_[learnRead_] || !learnStage_[learnRead_]) return false;
+    if (validatedSafeSeq_ < learnSubmitSeq_[learnRead_]) {
+        ctx_->Flush(); // its result is still on the way
+        return false;
+    }
+    ID3D11Texture2D* stage = learnStage_[learnRead_].Get();
+    D3D11_MAPPED_SUBRESOURCE m{};
+    const HRESULT hr = ctx_->Map(stage, 0, D3D11_MAP_READ, D3D11_MAP_FLAG_DO_NOT_WAIT, &m);
+    if (hr == DXGI_ERROR_WAS_STILL_DRAWING) return false;
+    learnPending_[learnRead_] = false;
+    learnRead_ = (learnRead_ + 1) % kLearnRing;
+    if (FAILED(hr) || !m.pData) {
+        CountFailure();
+        return false;
+    }
+    D3D11_TEXTURE2D_DESC td{};
+    stage->GetDesc(&td);
+    bool ok = true;
+    try {
+        out.resize(static_cast<size_t>(td.Width) * td.Height * 4u);
+        for (uint32_t y = 0; y < td.Height; ++y) {
+            std::memcpy(out.data() + static_cast<size_t>(y) * td.Width * 4u,
+                        static_cast<const uint8_t*>(m.pData) + static_cast<size_t>(y) * m.RowPitch, static_cast<size_t>(td.Width) * 8u);
+        }
+        w = td.Width;
+        h = td.Height;
+    } catch (const std::bad_alloc&) {
+        ok = false; // one sample less
+    }
+    ctx_->Unmap(stage, 0);
+    return ok;
 }
 
 void GpuPipeline::DrawPresent(ID3D11RenderTargetView* rtv, ID3D11ShaderResourceView* filtered, int stateIdx) {
@@ -1660,20 +1798,26 @@ bool GpuPipeline::ExecuteFrame(const FrameRunParams& params, ID3D11RenderTargetV
         hasRendered_ = false;
         stateCopyMissed_ = false;
         for (int i = 0; i < kStageRing; ++i) stateStagePending_[i] = false;
+        validatedSafeSeq_ = failedSafetySeq_ = 0;
+        learnUnsafeDrops_ += LearnPending();
+        DropLearnSamples(); // their safety results are gone
     }
     if (params.latchBypass) {
         StateRecord latched{};
         latched.bypass = 1u;
         ctx_->UpdateSubresource(stateBuf_[1 - currStateIdx_].Get(), 0, nullptr, &latched, sizeof(latched), 0);
         carriedBypass_ = true;
+        validatedSafeSeq_ = 0;
     }
 
     const Settings es = params.settings.Clamped();
     const bool analysis = es.analysisOverlay;
     std::wstring resErr;
     bool composite = analysis && EnsureAnalysisResources(resErr) && EnsureFinalTargets(false, resErr);
+    // A draft under review replaces the selected mask on screen; a clean screenshot needs its own picture then.
+    const bool draftOn = params.draftContentId != 0 && draftSrv_ && draftId_ == params.draftContentId;
     bool wantShot = params.captureShot && !shotPending_ &&
-                    EnsureFinalTargets(params.shotIncludeHud, resErr);
+                    EnsureFinalTargets(params.shotIncludeHud || draftOn, resErr);
     bool wantHans = es.localHighlights && EnsureHansResources(resErr);
 
     FrameCB cb = BuildFrameCB(params, tileCount_);
@@ -1684,9 +1828,28 @@ bool GpuPipeline::ExecuteFrame(const FrameRunParams& params, ID3D11RenderTargetV
     cb.maskActive = maskOn ? 1u : 0u;
     cb.maskInvert = (maskOn && es.invertMask) ? 1u : 0u;
     if (testForgeMaskInvert_ && !maskOn) cb.maskInvert = 1u;
-    frameMaskSrv_ = maskOn ? maskSrv_.Get() : maskFallbackSrv_.Get();
+    ID3D11ShaderResourceView* const savedMaskSrv = maskOn ? maskSrv_.Get() : maskFallbackSrv_.Get();
+    const uint32_t savedMaskActive = cb.maskActive, savedMaskInvert = cb.maskInvert;
+    if (draftOn) {
+        cb.maskActive = 1u;
+        cb.maskInvert = 0u;
+    }
+    frameMaskSrv_ = draftOn ? draftSrv_.Get() : savedMaskSrv;
     drawnMaskId_ = maskOn ? residentId_ : 0;
-    const uint32_t effectiveView = (maskOn && params.maskOverlay) ? kMaskOverlayView : static_cast<uint32_t>(es.preview);
+    drawnDraftId_ = draftOn ? draftId_ : 0;
+    const bool maskView = draftOn ? params.draftOverlay : (maskOn && params.maskOverlay);
+    const uint32_t effectiveView = maskView ? kMaskOverlayView : static_cast<uint32_t>(es.preview);
+    // Draws the picture the saved settings alone would give.
+    auto drawSaved = [&](FrameCB clean, ID3D11RenderTargetView* rtv, ID3D11ShaderResourceView* filtered) {
+        clean.debugMode = 0u;
+        clean.maskActive = savedMaskActive;
+        clean.maskInvert = savedMaskInvert;
+        if (!UpdateFrameCB(clean)) return false;
+        ID3D11ShaderResourceView* const shown = std::exchange(frameMaskSrv_, savedMaskSrv);
+        DrawPresent(rtv, filtered, currStateIdx_);
+        frameMaskSrv_ = shown;
+        return true;
+    };
     cb.debugMode = effectiveView;
     // With the composite path, every preview and output dither are applied after analysis: measure the clean image.
     const uint32_t origFlags = cb.flags;
@@ -1754,6 +1917,12 @@ bool GpuPipeline::ExecuteFrame(const FrameRunParams& params, ID3D11RenderTargetV
     lastSubmission_ = params.safetySubmission ? params.safetySubmission : lastSubmission_ + 1;
     ++submitCounter_; // once per frame, before stamping; FlushSafety uses the same number
     QueueStateCopy(currStateIdx_);
+
+    // Learn HUD reads the picture exactly as it was captured: before sharpening or smoothing reuse texA_.
+    if (params.captureLearn && params.freshFrame && !carriedBypass_ && !(hasReadState_ && lastReadState_.bypass != 0u)) {
+        if (EnsureLearnResources()) outRes.learnQueued = QueueLearnSample();
+        else outRes.learnFailed = true;
+    }
 
     // Common fullscreen state
     D3D11_VIEWPORT vp{ 0.0f, 0.0f, static_cast<float>(width_), static_cast<float>(height_), 0.0f, 1.0f };
@@ -1849,10 +2018,7 @@ bool GpuPipeline::ExecuteFrame(const FrameRunParams& params, ID3D11RenderTargetV
         DrawPresent(targetRtv, latestSrv, currStateIdx_);
         if (wantShot) {
             // Pure post-ITM image (no preview) and, with the HUD option, the on-screen image.
-            FrameCB pure = cb;
-            pure.debugMode = 0u;
-            if (UpdateFrameCB(pure)) {
-                DrawPresent(rtvFinal_.Get(), latestSrv, currStateIdx_);
+            if (drawSaved(cb, rtvFinal_.Get(), latestSrv)) {
                 shotSource = texFinal_.Get();
                 if (params.shotIncludeHud) {
                     shotSource = nullptr;
@@ -1898,8 +2064,10 @@ bool GpuPipeline::ExecuteFrame(const FrameRunParams& params, ID3D11RenderTargetV
             if (params.shotIncludeHud) {
                 DrawComposite(rtvComposite_.Get(), latestSrv, currStateIdx_);
                 shotSource = texComposite_.Get();
-            } else {
+            } else if (!draftOn) {
                 shotSource = texFinal_.Get(); // always the clean image on this path
+            } else if (drawSaved(cb, rtvComposite_.Get(), latestSrv)) {
+                shotSource = texComposite_.Get(); // the meters measured the draft; the file must not show it
             }
         }
     }

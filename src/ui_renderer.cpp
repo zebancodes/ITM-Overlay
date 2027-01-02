@@ -1,5 +1,7 @@
 #include "ui_renderer.h"
 #include "ui_mask.h"
+#include "hud_learner.h"
+#include "overlay.h" // LearnFailureText, for the layout check
 
 namespace wgc_itm {
 
@@ -127,6 +129,10 @@ std::wstring EffectiveReasonLine(const UiStatusSnapshot& status) {
     if (!status.warningText.empty()) return status.warningText;
     if (status.state == OverlayState::ArmedHidden) return L"Paused — HDR overlay is hidden. Click Resume or press Ctrl+Alt+Shift+O.";
     if (status.state == OverlayState::Priming || status.state == OverlayState::PrimingAlpha0) return L"Starting HDR — validating first frames safely.";
+    if (LearnHudBusy(status.learn.state) && status.shotStatus.empty() && status.presetError.empty()) {
+        return status.learn.state == LearnHudState::Review ? std::wstring(L"Learn HUD is ready to review in Advanced -> UI & Edges.")
+                                                           : L"Learn HUD: " + UiRenderer::LearnStatusLine(status.learn);
+    }
     // Below every safety, target, screenshot and preset message.
     if (!status.settings.uiMaskFile.empty() && IsMaskError(status.maskStatus) && !status.maskRefreshing &&
         status.shotStatus.empty() && status.presetError.empty()) {
@@ -424,6 +430,26 @@ void UiRenderer::ControlHelpText(UiControlId id, bool enabled, const wchar_t*& o
         return enabled
             ? set(L"Mask Overlay", L"Cyan shows where the PNG applies. Turn it off to return to your previous view.")
             : set(L"Mask Overlay (Disabled)", L"Load a valid PNG to check alignment.");
+    case UiControlId::BtnLearnHud:
+        return enabled
+            ? set(L"Learn HUD", L"Makes a mask from whatever stays put on screen. Click, go to your game, and look left, right, up and down for about 5 seconds. You check the result before it is saved.")
+            : set(L"Learn HUD (Busy)", L"Finish or cancel the current one first.");
+    case UiControlId::BtnLearnAdd:
+        return enabled
+            ? set(L"Add to Mask", L"Learn again and add the result to the current mask. First show what was missing, such as target, raid or bag frames. Areas already covered stay covered.")
+            : set(L"Add to Mask (Disabled)", L"Choose or learn a working mask first.");
+    case UiControlId::BtnLearnCancel:
+        return enabled
+            ? set(L"Cancel Learn HUD", L"Stop and go back to the mask you had. Nothing is saved.")
+            : set(L"Cancel Learn HUD (Disabled)", L"Saving the mask now. Wait a moment for it to finish.");
+    case UiControlId::LearnRegionMap:
+        return set(L"Found Areas", L"Cyan areas will be dimmed. Click one to leave it out, such as your character or weapon; click again to bring it back. Keyboard: Left / Right, then Space.");
+    case UiControlId::BtnLearnSave:
+        return enabled
+            ? set(L"Save Mask", L"Save the cyan areas as a new PNG in the masks folder and use it right away. Existing PNGs are never replaced.")
+            : set(L"Save Mask (Disabled)", L"Keep at least one area first.");
+    case UiControlId::BtnLearnRetry:
+        return set(L"Retry", L"Drop this result and record again.");
     default:
         return set(L"Control Studio", L"Pick an SDR game on an [HDR display] and click Start HDR, or click Focus in 5s and switch to it. Ctrl+Alt+Shift plus: O pause, B split, S screenshot, A meters.");
     }
@@ -466,6 +492,11 @@ void UiRenderer::ResolveHelp(UiControlId id, bool enabled, const UiStatusSnapsho
             outTitle = L"Refresh Masks (Mask Unavailable)";
             outBody = advice;
         }
+    }
+    if (!enabled && LearnHudBusy(status.learn.state) &&
+        (id == UiControlId::BtnMaskPrev || id == UiControlId::BtnMaskNext || id == UiControlId::ChkInvertMask ||
+         id == UiControlId::ChkMaskOverlay)) {
+        outBody = L"Finish or cancel Learn HUD first.";
     }
 }
 
@@ -521,20 +552,73 @@ bool UiRenderer::SettingControlEnabled(UiControlId id, const Settings& s) {
 
 bool UiRenderer::SettingControlEnabled(UiControlId id, const UiStatusSnapshot& status) {
     const Settings& s = status.settings;
+    const LearnHudStatus& learn = status.learn;
+    const bool learning = LearnHudBusy(learn.state);
     switch (id) {
+    case UiControlId::BtnLearnHud:
+        return !learning;
+    case UiControlId::BtnLearnAdd:
+        return !learning && status.maskUsable;
+    case UiControlId::BtnLearnCancel:
+        return learning && !(learn.state == LearnHudState::Processing && learn.saving);
+    case UiControlId::LearnRegionMap:
+    case UiControlId::BtnLearnRetry:
+        return learn.state == LearnHudState::Review && learn.draft;
+    case UiControlId::BtnLearnSave:
+        return learn.state == LearnHudState::Review && learn.draft && learn.included != 0;
     case UiControlId::BtnMatchEdgeWhite: // one limit for the borders and the PNG
     case UiControlId::SldMarginWhite:
         return s.marginDimmer || status.maskUsable;
     case UiControlId::BtnMaskPrev:
     case UiControlId::BtnMaskNext:
-        return !s.uiMaskFile.empty() || (status.maskCatalog && !status.maskCatalog->leaves.empty());
+        return !learning && (!s.uiMaskFile.empty() || (status.maskCatalog && !status.maskCatalog->leaves.empty()));
+    case UiControlId::ChkInvertMask:
+        return !learning && SettingControlEnabled(id, s);
     case UiControlId::ChkMaskOverlay:
-        return status.maskUsable || status.maskOverlay; // an active overlay can always be turned off
+        return !learning && (status.maskUsable || status.maskOverlay); // an active overlay can always be turned off
     case UiControlId::SldSplit:
         return SettingControlEnabled(id, s) && !status.maskOverlay;
     default:
         return SettingControlEnabled(id, s);
     }
+}
+
+std::wstring UiRenderer::LearnStatusLine(const LearnHudStatus& learn) {
+    wchar_t buf[96]{};
+    switch (learn.state) {
+    case LearnHudState::Armed:
+        return learn.hasTarget ? L"Waiting: click your game window" : L"Waiting: start HDR on your game";
+    case LearnHudState::Countdown:
+        std::swprintf(buf, std::size(buf), L"Get ready to look around: %u", learn.countdownSec);
+        return buf;
+    case LearnHudState::Recording:
+        std::swprintf(buf, std::size(buf), L"%u%% - %ls", learn.progressPercent,
+                      (learn.needX && learn.needY) ? L"look left, right, up, down" : learn.needX ? L"now look left and right"
+                                                   : learn.needY ? L"now look up and down" : L"keep looking around");
+        return buf;
+    case LearnHudState::Processing:
+        return learn.saving ? L"Saving the mask\u2026" : L"Finding your HUD\u2026";
+    default:
+        return {};
+    }
+}
+
+std::wstring UiRenderer::LearnReviewSummary(const LearnHudStatus& learn) {
+    if (!learn.draft) return {};
+    uint32_t kept = 0;
+    for (size_t i = 0; i < learn.draft->regions.size(); ++i) kept += static_cast<uint32_t>((learn.included >> i) & 1u);
+    wchar_t buf[128]{};
+    std::swprintf(buf, std::size(buf), L"%u of %zu regions kept \u00B7 %.1f%% screen covered\nClick an area to remove or restore it.", kept,
+                  learn.draft->regions.size(), static_cast<double>(learn.coverage) * 100.0);
+    return buf;
+}
+
+int UiRenderer::LearnRegionAt(const UiControlItem& map, const LearnHudStatus& learn, float xDip, float yDip) {
+    const float w = map.rect.right - map.rect.left, h = map.rect.bottom - map.rect.top;
+    if (!learn.draft || w <= 0.0f || h <= 0.0f) return -1;
+    constexpr float kSlackDip = 5.0f;
+    return learn.draft->RegionAt((xDip - map.rect.left) / w, (yDip - map.rect.top) / h,
+                                 kSlackDip * static_cast<float>(learn.draft->cellsW) / w);
 }
 
 const wchar_t* UiRenderer::MaskStatusNote(const UiStatusSnapshot& status) {
@@ -668,7 +752,8 @@ bool UiRenderer::EnsureBrushes() {
            mk(0x9BA8BC, 1.0f, brMuted_) &&
            mk(0x34D399, 1.0f, brOk_) &&
            mk(0x133027, 1.0f, brOkBg_) &&
-           mk(0x0D1117, 1.0f, brTrack_);
+           mk(0x0D1117, 1.0f, brTrack_) &&
+           mk(0x4FD8EB, 1.0f, brLearn_);
 }
 
 bool UiRenderer::RebuildTarget(IDXGISwapChain1* swapChain, float dpi) {
@@ -703,6 +788,9 @@ void UiRenderer::Shutdown() noexcept {
     brBorder_.Reset(); brAccent_.Reset(); brFocus_.Reset();
     brWarnBg_.Reset(); brWarnText_.Reset(); brErrText_.Reset();
     brText_.Reset(); brMuted_.Reset(); brOk_.Reset(); brOkBg_.Reset(); brTrack_.Reset();
+    brLearn_.Reset();
+    learnDash_.Reset();
+    ReleaseLearnBitmaps();
     d2dCtx_.Reset();
     d2dDevice_.Reset();
     dwFactory_.Reset();
@@ -885,6 +973,8 @@ void UiRenderer::BuildLayout(float widthDip, float heightDip, float scrollY,
     legendText_.clear();
     transportRect_ = {};
     transportText_.clear();
+    learnTextRect_ = {};
+    learnText_.clear();
     shotStatusRect_ = {};
     shotStatusText_.clear();
     shotStatusIsError_ = status.shotStatusIsError;
@@ -1096,6 +1186,57 @@ void UiRenderer::BuildLayout(float widthDip, float heightDip, float scrollY,
             pushSlider(x, y, sldW, id, label, lo, hi, cur, 1.0f, FmtFloat(cur, 0), splitFrac);
             items_.push_back({ matchId, UiControlKind::Button, D2D1::RectF(x + sldW + 4.0f, rowTop, x + w, rowTop + rowH),
                                L"Match", L"", 0, 1, 0, 1, matchEnabled, false, false, false, false });
+        };
+        // Learn HUD: two buttons, then progress with Cancel, then the picture to review.
+        auto learnRows = [&](float x, float& y, float w) {
+            const LearnHudStatus& learn = status.learn;
+            constexpr float kGap = 4.0f;
+            auto place = [&](float left, float width, UiControlId id, const wchar_t* label, bool accent) {
+                items_.push_back({ id, UiControlKind::Button, D2D1::RectF(left, y - scrollY, left + width, y + rowH - scrollY), label, L"",
+                                   0, 1, 0, 1, SettingControlEnabled(id, status), false, accent, false, false });
+            };
+            auto text = [&](const std::wstring& t, bool error) {
+                float th = 18.0f;
+                if (dwFactory_) {
+                    ComPtr<IDWriteTextLayout> ly; float used = 11.0f; DWRITE_TEXT_METRICS tm{};
+                    FitText(t, L"Segoe UI", DWRITE_FONT_WEIGHT_NORMAL, 11.0f, 10.5f, w, 120.0f, ly, used, tm);
+                    th = std::max(th, std::ceil(tm.height) + 2.0f);
+                }
+                learnText_ = t;
+                learnTextIsError_ = error;
+                learnTextRect_ = D2D1::RectF(x, y - scrollY, x + w, y + th - scrollY);
+                y += th + 5.0f;
+            };
+            if (learn.state == LearnHudState::Review && learn.draft) {
+                const LearnHudDraft& d = *learn.draft;
+                text(learn.message.empty() ? LearnReviewSummary(learn) : learn.message, !learn.message.empty());
+                // As large as the column allows, but never taller than what can be seen at once.
+                const float aspect = static_cast<float>(std::max(1u, d.srcW)) / static_cast<float>(std::max(1u, d.srcH));
+                const float maxH = std::clamp(bodyClipBottom_ - bodyClipTop_ - 12.0f, 80.0f, 320.0f);
+                const float mapW = std::max(24.0f, std::min(w, maxH * aspect));
+                const float mapH = std::max(24.0f, mapW / aspect);
+                items_.push_back({ UiControlId::LearnRegionMap, UiControlKind::RegionMap, D2D1::RectF(x, y - scrollY, x + mapW, y + mapH - scrollY),
+                                   L"", L"", 0, 1, 0, 1, SettingControlEnabled(UiControlId::LearnRegionMap, status), false, false, false, false });
+                y += mapH + 5.0f;
+                const float third = (w - 2.0f * kGap) / 3.0f;
+                const bool canSave = SettingControlEnabled(UiControlId::BtnLearnSave, status);
+                place(x, third, UiControlId::BtnLearnSave, L"Save Mask", canSave);
+                place(x + third + kGap, third, UiControlId::BtnLearnRetry, L"Retry", false);
+                place(x + 2.0f * (third + kGap), third, UiControlId::BtnLearnCancel, L"Cancel", false);
+                y += rowStep;
+            } else if (LearnHudBusy(learn.state)) {
+                constexpr float kCancelW = 92.0f;
+                items_.push_back({ UiControlId::None, UiControlKind::Button, D2D1::RectF(x, y - scrollY, x + w - kCancelW - kGap, y + rowH - scrollY),
+                                   LearnStatusLine(learn), L"", 0, 1, 0, 1, false, false, false, false, false });
+                place(x + w - kCancelW, kCancelW, UiControlId::BtnLearnCancel, L"Cancel Learn", false);
+                y += rowStep;
+            } else {
+                const float half = (w - kGap) * 0.5f;
+                place(x, half, UiControlId::BtnLearnHud, L"Learn HUD", false);
+                place(x + half + kGap, half, UiControlId::BtnLearnAdd, L"Add to Mask", false);
+                y += rowStep;
+                if (!learn.message.empty()) text(learn.message, true);
+            }
         };
         // Rows shown on both Basic and an Advanced sub-tab (never on the same page).
         auto rowDimEdges = [&](float x, float& y, float w) {
@@ -1340,6 +1481,7 @@ void UiRenderer::BuildLayout(float widthDip, float heightDip, float scrollY,
                                        L"Refresh", L"", 0, 1, 0, 1, true, false, false, false, false });
                     yL += rowStep;
                 }
+                learnRows(xL, yL, colW);
                 pushToggle(xL, yL, colW, UiControlId::ChkInvertMask, L"Invert Mask", s.invertMask);
                 pushToggle(xL, yL, colW, UiControlId::ChkMaskOverlay, L"Mask Overlay", status.maskOverlay);
                 rowDimEdges(xL, yL, colW);
@@ -1452,6 +1594,7 @@ void UiRenderer::BuildLayout(float widthDip, float heightDip, float scrollY,
         shotDrawerRect_ = {}; shotPrivacyRect_ = {}; shotPrivacyText_.clear();
         legendRect_ = {}; legendText_.clear();
         transportRect_ = {}; transportText_.clear();
+        learnTextRect_ = {}; learnText_.clear();
         shotStatusRect_ = {}; shotStatusText_.clear();
         statusRect_ = {}; statusText_.clear(); subTabBarRect_ = {};
         buildBody(widthDip - pad - kScrollbarGutterDip, contentEnd);
@@ -1562,6 +1705,15 @@ void UiRenderer::BuildLayout(float widthDip, float heightDip, float scrollY,
             lastMetrics_.allFit = false;
             if (lastMetrics_.firstIssue.empty()) lastMetrics_.firstIssue = L"Starter summary overflow";
         }
+        if (!learnText_.empty()) {
+            bool fits = FitText(learnText_, L"Segoe UI", DWRITE_FONT_WEIGHT_NORMAL, 11.0f, 10.5f, learnTextRect_.right - learnTextRect_.left,
+                                learnTextRect_.bottom - learnTextRect_.top, ly, usedSz, tm);
+            for (const auto& it : items_) fits = fits && (it.isHeader || !RectsOverlap(it.rect, learnTextRect_));
+            if (!fits) {
+                lastMetrics_.allFit = false;
+                if (lastMetrics_.firstIssue.empty()) lastMetrics_.firstIssue = L"Learn HUD text overflow";
+            }
+        }
         if (!FitText(instructionText_, L"Segoe UI", DWRITE_FONT_WEIGHT_NORMAL, 11.0f, 10.0f,
                      instructionRect_.right - instructionRect_.left - 8.0f,
                      instructionRect_.bottom - instructionRect_.top, ly, usedSz, tm, true)) {
@@ -1621,6 +1773,62 @@ UiControlId UiRenderer::HoverHitTest(float xDip, float yDip, UiControlItem* outI
     return UiControlId::None;
 }
 
+void UiRenderer::ReleaseLearnBitmaps() noexcept {
+    learnDrawn_.reset();
+    learnThumb_.Reset();
+    learnAreas_.Reset();
+}
+
+void UiRenderer::DrawRegionMap(const UiControlItem& it, const LearnHudStatus& learn, bool focused, uint32_t chosen) {
+    if (!learn.draft) return;
+    const LearnHudDraft& d = *learn.draft;
+    const size_t cells = static_cast<size_t>(d.cellsW) * d.cellsH;
+    if (learnDrawn_ != learn.draft || !learnThumb_ || !learnAreas_ || learnDrawnIncluded_ != learn.included) {
+        const D2D1_BITMAP_PROPERTIES1 props = D2D1::BitmapProperties1(
+            D2D1_BITMAP_OPTIONS_NONE, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED));
+        const D2D1_SIZE_U size{ d.cellsW, d.cellsH };
+        std::vector<uint32_t> px(cells);
+        if (learnDrawn_ != learn.draft || !learnThumb_) {
+            learnThumb_.Reset();
+            for (size_t i = 0; i < cells; ++i) px[i] = 0xFF000000u | (d.thumb[i] * 0x010101u);
+            d2dCtx_->CreateBitmap(size, px.data(), d.cellsW * 4u, &props, learnThumb_.GetAddressOf());
+        }
+        // Kept: cyan glass. Left out: darkened, so the picture itself shows what was removed.
+        for (size_t i = 0; i < cells; ++i) {
+            const uint8_t label = d.labels[i];
+            px[i] = label == 0 ? 0u : ((learn.included >> (label - 1)) & 1u) ? 0x80286C76u : 0x60202020u;
+        }
+        learnAreas_.Reset();
+        d2dCtx_->CreateBitmap(size, px.data(), d.cellsW * 4u, &props, learnAreas_.GetAddressOf());
+        learnDrawn_ = learn.draft;
+        learnDrawnIncluded_ = learn.included;
+    }
+    if (!learnDash_) {
+        const D2D1_STROKE_STYLE_PROPERTIES1 dash = D2D1::StrokeStyleProperties1(
+            D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT, D2D1_CAP_STYLE_FLAT, D2D1_LINE_JOIN_MITER, 10.0f, D2D1_DASH_STYLE_DASH);
+        d2dFactory_->CreateStrokeStyle(&dash, nullptr, 0, learnDash_.GetAddressOf());
+    }
+    // The last cell can reach a little past the picture.
+    const D2D1_RECT_F src{ 0.0f, 0.0f, static_cast<float>(d.srcW) / 4.0f, static_cast<float>(d.srcH) / 4.0f };
+    for (ID2D1Bitmap1* bmp : { learnThumb_.Get(), learnAreas_.Get() }) {
+        if (bmp) d2dCtx_->DrawBitmap(bmp, &it.rect, 1.0f, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC, &src);
+    }
+    const float sx = (it.rect.right - it.rect.left) / src.right, sy = (it.rect.bottom - it.rect.top) / src.bottom;
+    for (size_t i = 0; i < d.regions.size(); ++i) {
+        const LearnRegion& r = d.regions[i];
+        const D2D1_RECT_F box{ it.rect.left + static_cast<float>(r.x0) * sx, it.rect.top + static_cast<float>(r.y0) * sy,
+                               std::min(it.rect.right, it.rect.left + static_cast<float>(r.x1) * sx),
+                               std::min(it.rect.bottom, it.rect.top + static_cast<float>(r.y1) * sy) };
+        const bool kept = ((learn.included >> i) & 1u) != 0;
+        if (focused && i == std::min<size_t>(chosen, d.regions.size() - 1)) {
+            d2dCtx_->DrawRectangle(box, brFocus_.Get(), 2.0f, kept ? nullptr : learnDash_.Get());
+        } else {
+            d2dCtx_->DrawRectangle(box, kept ? brLearn_.Get() : brMuted_.Get(), 1.0f, kept ? nullptr : learnDash_.Get());
+        }
+    }
+    d2dCtx_->DrawRectangle(it.rect, focused ? brFocus_.Get() : brBorder_.Get(), focused ? 2.0f : 1.0f);
+}
+
 bool UiRenderer::Render(const UiStatusSnapshot& status,
                         const std::vector<WindowListEntry>& windows,
                         size_t selectedWindowIdx,
@@ -1638,6 +1846,8 @@ bool UiRenderer::Render(const UiStatusSnapshot& status,
         scrollY = std::clamp(scrollY, 0.0f, maxScr);
         BuildLayout(widthDip, heightDip, scrollY, status, windows, selectedWindowIdx, presets, selectedPresetIdx, view, false);
     }
+
+    if (!status.learn.draft) ReleaseLearnBitmaps();
 
     d2dCtx_->BeginDraw();
     d2dCtx_->Clear(D2D1::ColorF(0x10141B, 1.0f));
@@ -1704,6 +1914,8 @@ bool UiRenderer::Render(const UiStatusSnapshot& status,
             d2dCtx_->DrawEllipse(thumb, it.enabled ? brTrack_.Get() : brBorder_.Get(), 1.5f);
             DrawLabel(it.valueText, D2D1::RectF(trR + 6.0f, it.rect.top, it.rect.right - 6.0f, it.rect.bottom),
                       it.enabled ? brText_.Get() : brMuted_.Get(), 11.0f, 10.0f, DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_ALIGNMENT_TRAILING);
+        } else if (it.kind == UiControlKind::RegionMap) {
+            DrawRegionMap(it, status.learn, isFocused && lastInputWasKeyboard, view.learnRegion);
         }
     };
 
@@ -1739,6 +1951,9 @@ bool UiRenderer::Render(const UiStatusSnapshot& status,
     }
     if (!transportText_.empty()) {
         DrawLabel(transportText_, transportRect_, brMuted_.Get(), 11.0f, 10.0f);
+    }
+    if (!learnText_.empty()) {
+        DrawLabel(learnText_, learnTextRect_, learnTextIsError_ ? brWarnText_.Get() : brMuted_.Get(), 11.0f, 10.5f);
     }
     if (!shotStatusText_.empty()) {
         DrawLabel(shotStatusText_, shotStatusRect_, shotStatusIsError_ ? brErrText_.Get() : brOk_.Get(),
@@ -1911,15 +2126,18 @@ bool UiRenderer::VerifyItemOrder(std::wstring& outDetail) const {
         }
     }
     // The page with the mask selector: mask, then what it shares with the borders, then the borders.
-    static constexpr UiControlId kMaskPage[] = {
-        UiControlId::BtnMaskPrev, UiControlId::BtnMaskNext, UiControlId::BtnMaskRefresh, UiControlId::ChkInvertMask,
+    std::vector<UiControlId> maskPage = { UiControlId::BtnMaskPrev, UiControlId::BtnMaskNext, UiControlId::BtnMaskRefresh };
+    for (const UiControlId id : { UiControlId::BtnLearnHud, UiControlId::BtnLearnAdd, UiControlId::LearnRegionMap,
+                                  UiControlId::BtnLearnSave, UiControlId::BtnLearnRetry, UiControlId::BtnLearnCancel }) {
+        if (std::find(ids.begin(), ids.end(), id) != ids.end()) maskPage.push_back(id); // which ones: VerifyLearnLayouts
+    }
+    for (const UiControlId id : {
+        UiControlId::ChkInvertMask,
         UiControlId::ChkMaskOverlay, UiControlId::ChkMarginDimmer, UiControlId::SldMarginWhite, UiControlId::BtnMatchEdgeWhite,
         UiControlId::SldMarginFeather, UiControlId::SldMarginTop, UiControlId::SldMarginBottom, UiControlId::SldMarginLeft,
-        UiControlId::SldMarginRight
-    };
+        UiControlId::SldMarginRight }) maskPage.push_back(id);
     const auto at = std::find(ids.begin(), ids.end(), UiControlId::BtnMaskPrev);
-    if (at != ids.end() && (static_cast<size_t>(ids.end() - at) != std::size(kMaskPage) ||
-                            !std::equal(std::begin(kMaskPage), std::end(kMaskPage), at))) {
+    if (at != ids.end() && !std::equal(maskPage.begin(), maskPage.end(), at, ids.end())) {
         outDetail = L"UI & Edges controls are out of order";
         return false;
     }
@@ -2045,6 +2263,140 @@ bool UiRenderer::VerifyMaskLayouts(const std::vector<WindowListEntry>& windows, 
     return true;
 }
 
+// Every Learn HUD state at this size: the right controls, strict fit, reveal by keyboard, and clicks that
+// land on the area they point at.
+bool UiRenderer::VerifyLearnLayouts(const std::vector<WindowListEntry>& windows, const std::vector<std::wstring>& presets,
+                                    float widthDip, float heightDip, int& checkedCases, std::wstring& outDetail) {
+    auto fail = [&outDetail](const wchar_t* what) { outDetail = std::wstring(L"Learn HUD layout: ") + what; return false; };
+    // A grid of separate areas over a picture of the given shape.
+    auto makeDraft = [](uint32_t srcW, uint32_t srcH, uint32_t columns, uint32_t rows) {
+        auto d = std::make_shared<LearnHudDraft>();
+        d->srcW = srcW; d->srcH = srcH;
+        d->cellsW = (srcW + 3) / 4; d->cellsH = (srcH + 3) / 4;
+        d->labels.assign(static_cast<size_t>(d->cellsW) * d->cellsH, 0);
+        d->thumb = d->labels;
+        for (uint32_t i = 0; i < columns * rows; ++i) {
+            const uint32_t cw = d->cellsW / columns, ch = d->cellsH / rows;
+            LearnRegion r{};
+            r.x0 = (i % columns) * cw + cw / 4; r.x1 = r.x0 + cw / 2;
+            r.y0 = (i / columns) * ch + ch / 4; r.y1 = r.y0 + ch / 2;
+            r.cells = (r.x1 - r.x0) * (r.y1 - r.y0);
+            for (uint32_t y = r.y0; y < r.y1; ++y) {
+                for (uint32_t x = r.x0; x < r.x1; ++x) d->labels[static_cast<size_t>(y) * d->cellsW + x] = static_cast<uint8_t>(i + 1);
+            }
+            d->regions.push_back(r);
+        }
+        return std::shared_ptr<const LearnHudDraft>(std::move(d));
+    };
+    using S = LearnHudState;
+    struct LearnCase {
+        LearnHudStatus learn;
+        bool usable = true;
+        std::vector<UiControlId> controls;
+    };
+    const std::vector<UiControlId> start = { UiControlId::BtnLearnHud, UiControlId::BtnLearnAdd };
+    const std::vector<UiControlId> busy = { UiControlId::BtnLearnCancel };
+    const std::vector<UiControlId> review = { UiControlId::LearnRegionMap, UiControlId::BtnLearnSave, UiControlId::BtnLearnRetry, UiControlId::BtnLearnCancel };
+    std::vector<LearnCase> cases;
+    auto add = [&cases](S state, bool usable, const std::vector<UiControlId>& controls, auto&& change) {
+        LearnCase c;
+        c.learn.state = state;
+        c.learn.session = 1;
+        c.usable = usable;
+        c.controls = controls;
+        change(c.learn);
+        cases.push_back(std::move(c));
+    };
+    const std::wstring longText = L"Learn HUD stopped because the game window changed size. Try again at the size you play in, and look left, right, up and down.";
+    add(S::Idle, false, start, [](LearnHudStatus&) {});
+    add(S::Idle, true, start, [](LearnHudStatus&) {});
+    add(S::Armed, true, busy, [](LearnHudStatus&) {});
+    add(S::Armed, true, busy, [](LearnHudStatus& l) { l.hasTarget = true; });
+    add(S::Countdown, true, busy, [](LearnHudStatus& l) { l.countdownSec = 2; });
+    for (int need = 0; need < 4; ++need) {
+        add(S::Recording, true, busy, [need](LearnHudStatus& l) { l.progressPercent = 100; l.needX = (need & 1) != 0; l.needY = (need & 2) != 0; });
+    }
+    add(S::Processing, true, busy, [](LearnHudStatus&) {});
+    add(S::Processing, true, busy, [](LearnHudStatus& l) { l.saving = true; });
+    add(S::Review, false, review, [&](LearnHudStatus& l) { l.draft = makeDraft(3840, 2160, 8, 8); l.included = kLearnAllRegions; l.coverage = 0.5999f; });
+    add(S::Review, true, review, [&](LearnHudStatus& l) { l.draft = makeDraft(3839, 1079, 6, 2); l.included = 0x5; l.adding = true; });
+    add(S::Review, true, review, [&](LearnHudStatus& l) { l.draft = makeDraft(1080, 1920, 2, 3); l.included = 0; });
+    add(S::Review, true, review, [&](LearnHudStatus& l) { l.draft = makeDraft(1920, 1080, 1, 1); l.included = 1; l.message = longText; });
+    add(S::Failed, true, start, [&](LearnHudStatus& l) { l.message = longText; });
+    // Every text a failed recording can end with.
+    std::vector<std::wstring> endings;
+    auto ending = [&](LearnFailure f, const LearnProgress& p, double timedOutSec) {
+        const std::wstring text = LearnFailureText(f, p, timedOutSec);
+        if (std::find(endings.begin(), endings.end(), text) != endings.end()) return;
+        endings.push_back(text);
+        add(S::Failed, true, start, [&](LearnHudStatus& l) { l.message = text; });
+    };
+    LearnProgress dark, similar, lost;
+    dark.noDetail = similar.tooSimilar = lost.notCamera = 1;
+    ending(LearnFailure::NoMotion, {}, 20.0);
+    for (const LearnProgress& p : { LearnProgress{}, dark, similar, lost }) ending(LearnFailure::NoMotion, p, 0.0);
+    for (const LearnFailure f : { LearnFailure::SidewaysOnly, LearnFailure::VerticalOnly, LearnFailure::NothingFound, LearnFailure::TooMuch,
+                                  LearnFailure::NoMemory, LearnFailure::Cancelled }) ending(f, {}, 0.0);
+    if (endings.size() != 11) return fail(L"two different failures read the same");
+
+    for (const LearnCase& c : cases) {
+        UiStatusSnapshot st{};
+        st.presetName = presets.empty() ? L"Default" : presets[0];
+        st.learn = c.learn;
+        TryMaskLeaf(L"mask a.png", st.settings.uiMaskFile);
+        st.maskUsable = c.usable;
+        st.maskStatus = c.usable ? MaskStatus::Ready : MaskStatus::Missing;
+        UiViewState vs{};
+        vs.page = UiPage::Advanced;
+        vs.advTab = AdvancedSubTab::EdgeDimming;
+        for (const bool notices : { false, true }) { // the narrowest view also has a preset error in it
+            if (notices) {
+                st.shotStatus = L"Saved WGC_HDR_20260101_000000-01_after.png (2.4 MB)";
+                st.presetError = L"Not saved: a different preset was loaded first. Click Save again.";
+            }
+            BuildLayout(widthDip, heightDip, 0.0f, st, windows, 0, presets, 0, vs, true);
+            if (!lastMetrics_.allFit || lastMetrics_.hasOverlap) return fail(lastMetrics_.firstIssue.c_str());
+            if (!VerifyItemOrder(outDetail)) return false;
+            std::vector<UiControlId> shown;
+            std::vector<std::pair<UiControlId, D2D1_RECT_F>> rows;
+            for (const auto& it : items_) {
+                if (it.isHeader || it.id == UiControlId::None) continue;
+                rows.push_back({ it.id, it.rect });
+                if (it.id >= UiControlId::BtnLearnHud && it.id <= UiControlId::BtnLearnRetry) shown.push_back(it.id);
+                if (it.enabled != SettingControlEnabled(it.id, st)) return fail(L"drawn and real state differ");
+            }
+            if (shown != c.controls) return fail(L"wrong controls for this state");
+            if (learnText_.empty() != (c.learn.message.empty() && c.learn.state != S::Review)) return fail(L"message missing");
+            // Tab brings each row, including the whole picture, into view, exactly as MoveFocus() scrolls.
+            const float maxScroll = MaxScroll(heightDip);
+            for (const auto& [id, rect] : rows) {
+                const float want = rect.bottom > bodyClipBottom_ - 4.0f ? rect.bottom - (bodyClipBottom_ - 4.0f) : 0.0f;
+                BuildLayout(widthDip, heightDip, std::clamp(want, 0.0f, maxScroll), st, windows, 0, presets, 0, vs, false);
+                const auto it = std::find_if(items_.begin(), items_.end(), [id = id](const UiControlItem& i) { return i.id == id; });
+                if (it == items_.end() || it->rect.top < bodyClipTop_ || it->rect.bottom > bodyClipBottom_ ||
+                    HoverHitTest((it->rect.left + it->rect.right) * 0.5f, (it->rect.top + it->rect.bottom) * 0.5f) != id) {
+                    return fail(L"a row cannot be brought fully into view");
+                }
+                if (id != UiControlId::LearnRegionMap) continue;
+                const LearnHudDraft& d = *c.learn.draft;
+                const float aspect = (it->rect.right - it->rect.left) / (it->rect.bottom - it->rect.top);
+                if (std::fabs(aspect * static_cast<float>(d.srcH) / static_cast<float>(d.srcW) - 1.0f) > 0.01f) return fail(L"picture is stretched");
+                for (size_t i = 0; i < d.regions.size(); ++i) {
+                    const LearnRegion& r = d.regions[i];
+                    const float x = it->rect.left + (it->rect.right - it->rect.left) * static_cast<float>(r.x0 + r.x1) * 0.5f / static_cast<float>(d.cellsW);
+                    const float y = it->rect.top + (it->rect.bottom - it->rect.top) * static_cast<float>(r.y0 + r.y1) * 0.5f / static_cast<float>(d.cellsH);
+                    if (HitTest(x, y) != UiControlId::LearnRegionMap || LearnRegionAt(*it, c.learn, x, y) != static_cast<int>(i)) {
+                        return fail(L"a click misses its area");
+                    }
+                }
+            }
+        }
+        if (!VerifyHelpFits(st, outDetail)) return false;
+        ++checkedCases;
+    }
+    return true;
+}
+
 bool UiRenderer::VerifyDpiLayouts(std::wstring& outDetail) {
     UiRenderer r;
     if (!r.Init(nullptr, nullptr, 96.0f)) {
@@ -2069,6 +2421,7 @@ bool UiRenderer::VerifyDpiLayouts(std::wstring& outDetail) {
 
     int checkedDisabledCount = 0;
     int checkedMaskCases = 0;
+    int checkedLearnCases = 0;
     for (float dpi : dpis) {
         r.currentDpi_ = dpi;
         for (const auto& nominal : sizes) {
@@ -2277,6 +2630,7 @@ bool UiRenderer::VerifyDpiLayouts(std::wstring& outDetail) {
                 !checkDisabledHover(UiControlId::SldRenofxRamp, advToneView, L"SldRenofxRamp") ||
                 !checkDisabledHover(UiControlId::SldRenofxGamutExp, advToneView, L"SldRenofxGamutExp") ||
                 !checkDisabledHover(UiControlId::BtnMaskNext, advEdgeView, L"BtnMaskNext") ||
+                !checkDisabledHover(UiControlId::BtnLearnAdd, advEdgeView, L"BtnLearnAdd") ||
                 !checkDisabledHover(UiControlId::ChkInvertMask, advEdgeView, L"ChkInvertMask") ||
                 !checkDisabledHover(UiControlId::ChkMaskOverlay, advEdgeView, L"ChkMaskOverlay") ||
                 !checkDisabledHover(UiControlId::SldMarginWhite, advEdgeView, L"SldMarginWhite") ||
@@ -2290,6 +2644,7 @@ bool UiRenderer::VerifyDpiLayouts(std::wstring& outDetail) {
                 return false;
             }
             if (!r.VerifyMaskLayouts(wins, presets, sz.first, sz.second, checkedMaskCases, outDetail)) return false;
+            if (!r.VerifyLearnLayouts(wins, presets, sz.first, sz.second, checkedLearnCases, outDetail)) return false;
         }
     }
 
@@ -2320,10 +2675,10 @@ bool UiRenderer::VerifyDpiLayouts(std::wstring& outDetail) {
         }
     }
 
-    wchar_t summary[256]{};
+    wchar_t summary[320]{};
     std::swprintf(summary, std::size(summary),
-                  L"4 DPIs x 5 sizes x 5 states x Basic+6 Adv tabs x drawer closed/open; unique IDs, focus order, 2-line help, 960x760 zero-scroll, %d disabled hover checks, %d UI mask states clean",
-                  checkedDisabledCount, checkedMaskCases);
+                  L"4 DPIs x 5 sizes x 5 states x Basic+6 Adv tabs x drawer closed/open; unique IDs, focus order, 2-line help, 960x760 zero-scroll, %d disabled hover checks, %d UI mask and %d Learn HUD states clean",
+                  checkedDisabledCount, checkedMaskCases, checkedLearnCases);
     outDetail = summary;
     return true;
 }

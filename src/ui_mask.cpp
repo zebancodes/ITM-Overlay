@@ -1,6 +1,7 @@
 #include "ui_mask.h"
 
 #include <new>
+#include <objbase.h>
 
 namespace wgc_itm {
 
@@ -14,6 +15,9 @@ std::atomic<void (*)()> MaskTestHooks::beforeFileOpen{nullptr};
 std::atomic<void (*)()> MaskTestHooks::afterFileRead{nullptr};
 std::atomic<uint32_t> MaskTestHooks::changeTimeAfterRead{0};
 std::atomic<HANDLE> MaskTestHooks::workerBarrier{nullptr};
+std::atomic<uint32_t> MaskTestHooks::failSaveFlush{0};
+std::atomic<uint32_t> MaskTestHooks::failSaveDispose{0};
+std::atomic<void (*)(const wchar_t*)> MaskTestHooks::beforeSaveRename{nullptr};
 
 namespace {
 
@@ -139,7 +143,9 @@ struct Listing {
     std::vector<MaskLeaf> links;   // valid names that are links: refused by name, never opened
 };
 
-MaskStatus ListFolder(const PinnedMaskFolder& folder, const MaskCancel& cancelled, Listing& out) {
+// Calls fn(name, record) for every entry, files and folders alike. None: complete, or cancelled.
+template <class Fn>
+MaskStatus VisitFolder(const PinnedMaskFolder& folder, const MaskCancel& cancelled, Fn&& fn) {
     // 8-byte aligned, as the directory records require.
     std::vector<uint64_t> buffer(64u * 1024u / sizeof(uint64_t));
     const auto* base = reinterpret_cast<const uint8_t*>(buffer.data());
@@ -161,22 +167,28 @@ MaskStatus ListFolder(const PinnedMaskFolder& folder, const MaskCancel& cancelle
                 return MaskStatus::Folder;
             }
             if (++entries > kMaxMaskDirEntries) return MaskStatus::TooLarge;
-            ListedFile f{};
-            const std::wstring_view name(rec->FileName, rec->FileNameLength / sizeof(wchar_t));
-            if (TryMaskLeaf(name, f.leaf)) {
-                if (rec->FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
-                    out.links.push_back(f.leaf);
-                } else if (!(rec->FileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
-                    f.fileId = static_cast<uint64_t>(rec->FileId.QuadPart);
-                    out.files.push_back(f);
-                }
-            }
+            fn(std::wstring_view(rec->FileName, rec->FileNameLength / sizeof(wchar_t)), *rec);
             const size_t next = rec->NextEntryOffset;
             if (next == 0) break;
             if (next < kHead || next > total - at) return MaskStatus::Folder;
             at += next;
         }
     }
+    return MaskStatus::None;
+}
+
+MaskStatus ListFolder(const PinnedMaskFolder& folder, const MaskCancel& cancelled, Listing& out) {
+    const MaskStatus st = VisitFolder(folder, cancelled, [&out](std::wstring_view name, const FILE_ID_BOTH_DIR_INFO& rec) {
+        ListedFile f{};
+        if (!TryMaskLeaf(name, f.leaf)) return;
+        if (rec.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) {
+            out.links.push_back(f.leaf);
+        } else if (!(rec.FileAttributes & FILE_ATTRIBUTE_DIRECTORY)) {
+            f.fileId = static_cast<uint64_t>(rec.FileId.QuadPart);
+            out.files.push_back(f);
+        }
+    });
+    if (st != MaskStatus::None) return st;
     std::sort(out.files.begin(), out.files.end(), [](const ListedFile& a, const ListedFile& b) {
         return MaskLeafLess(a.leaf, b.leaf);
     });
@@ -636,6 +648,101 @@ bool SameCatalogFile(const ListedFile& a, const ListedFile& b) {
     return MaskLeafSameFile(a.leaf, b.leaf);
 }
 
+constexpr std::wstring_view kLearnedStem = L"learned_hud_";
+constexpr uint32_t kMaxLearnedNumber = 9999;
+
+std::wstring LearnedName(uint32_t number) {
+    wchar_t name[32]{};
+    std::swprintf(name, std::size(name), L"%ls%02u.png", kLearnedStem.data(), number);
+    return name;
+}
+
+// The number in a learned mask's name, in any letter case and with any zeros in front; 0: another name.
+uint32_t LearnedNumberOf(std::wstring_view name) {
+    if (name.size() < kLearnedStem.size() + 5) return 0;
+    const std::wstring_view digits = name.substr(kLearnedStem.size(), name.size() - kLearnedStem.size() - 4);
+    auto same = [](std::wstring_view a, std::wstring_view b) {
+        return CompareStringOrdinal(a.data(), static_cast<int>(a.size()), b.data(), static_cast<int>(b.size()), TRUE) == CSTR_EQUAL;
+    };
+    if (!same(name.substr(0, kLearnedStem.size()), kLearnedStem) || !same(name.substr(name.size() - 4), L".png")) return 0;
+    uint32_t v = 0;
+    for (const wchar_t c : digits) {
+        if (c < L'0' || c > L'9' || v > kMaxLearnedNumber) return 0;
+        v = v * 10 + static_cast<uint32_t>(c - L'0');
+    }
+    return v <= kMaxLearnedNumber ? v : 0;
+}
+
+// A file of our own, open from creation to its final name. It is removed unless Keep() is called.
+class NewMaskFile {
+public:
+    ~NewMaskFile() {
+        if (handle_ == INVALID_HANDLE_VALUE) return;
+        FILE_DISPOSITION_INFO gone{};
+        gone.DeleteFile = TRUE;
+        const bool marked = keep_ || (MaskTestHooks::failSaveDispose.exchange(0, std::memory_order_acq_rel) == 0 &&
+                                      SetFileInformationByHandle(handle_, FileDispositionInfo, &gone, sizeof(gone)));
+        CloseHandle(handle_);
+        if (marked) return;
+        // By name only if it is still the very file created here.
+        const HANDLE again = CreateFileW(path_.c_str(), DELETE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                         nullptr, OPEN_EXISTING, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (again == INVALID_HANDLE_VALUE) return;
+        if (CaptureFileIdentity(again).Matches(id_)) SetFileInformationByHandle(again, FileDispositionInfo, &gone, sizeof(gone));
+        CloseHandle(again);
+    }
+    NewMaskFile() = default;
+    NewMaskFile(const NewMaskFile&) = delete;
+    NewMaskFile& operator=(const NewMaskFile&) = delete;
+
+    bool Create(const PinnedMaskFolder& folder) {
+        GUID guid{};
+        if (FAILED(CoCreateGuid(&guid))) return false;
+        wchar_t name[64]{};
+        std::swprintf(name, std::size(name), L".tmp_mask_%08lx%04x%04x%02x%02x%02x%02x%02x%02x%02x%02x.png", guid.Data1, guid.Data2,
+                      guid.Data3, guid.Data4[0], guid.Data4[1], guid.Data4[2], guid.Data4[3], guid.Data4[4], guid.Data4[5], guid.Data4[6],
+                      guid.Data4[7]);
+        path_ = folder.Path() + L"\\" + name;
+        handle_ = CreateFileW(path_.c_str(), GENERIC_WRITE | DELETE | FILE_READ_ATTRIBUTES, 0, nullptr, CREATE_NEW,
+                              FILE_ATTRIBUTE_NORMAL, nullptr);
+        if (handle_ == INVALID_HANDLE_VALUE) return false;
+        id_ = CaptureFileIdentity(handle_);
+        return id_.valid && id_.volSerial == folder.Volume() && SamePath(FinalPath(handle_), path_);
+    }
+    bool Write(const std::vector<uint8_t>& data, const MaskCancel& cancelled) {
+        for (size_t at = 0; at < data.size();) {
+            if (cancelled && cancelled()) return false;
+            const DWORD want = static_cast<DWORD>(std::min<size_t>(kReadChunk, data.size() - at));
+            DWORD wrote = 0;
+            if (!WriteFile(handle_, data.data() + at, want, &wrote, nullptr) || wrote != want) return false;
+            at += wrote;
+        }
+        return MaskTestHooks::failSaveFlush.exchange(0, std::memory_order_acq_rel) == 0 && FlushFileBuffers(handle_);
+    }
+    // ERROR_SUCCESS, or why the file still has its temporary name.
+    DWORD RenameTo(const std::wstring& dest) {
+        std::vector<uint64_t> buffer((sizeof(FILE_RENAME_INFO) + dest.size() * sizeof(wchar_t)) / sizeof(uint64_t) + 1, 0);
+        auto* info = reinterpret_cast<FILE_RENAME_INFO*>(buffer.data());
+        info->ReplaceIfExists = FALSE;
+        info->FileNameLength = static_cast<DWORD>(dest.size() * sizeof(wchar_t));
+        std::memcpy(info->FileName, dest.data(), info->FileNameLength);
+        if (!SetFileInformationByHandle(handle_, FileRenameInfo, info, static_cast<DWORD>(buffer.size() * sizeof(uint64_t)))) {
+            return GetLastError();
+        }
+        path_ = dest;
+        return ERROR_SUCCESS;
+    }
+    HANDLE Get() const { return handle_; }
+    const FileIdentity& Identity() const { return id_; }
+    void Keep() { keep_ = true; }
+
+private:
+    HANDLE handle_ = INVALID_HANDLE_VALUE;
+    std::wstring path_;
+    FileIdentity id_{};
+    bool keep_ = false;
+};
+
 } // namespace
 
 // Same characters as a preset name. Written without allocations because Settings::IsValid() uses it.
@@ -818,6 +925,103 @@ MaskStatus DecodeMaskPng(IWICImagingFactory* factory, const std::vector<uint8_t>
     if (FAILED(hr)) return StatusOf(hr);
     if (w != headerW || h != headerH) return MaskStatus::InvalidPng;
     return ConvertMaskSource(factory, frame.Get(), cancelled, out);
+}
+
+bool EncodeMaskPng(IWICImagingFactory* factory, const DecodedMask& mask, std::vector<uint8_t>& outPng) {
+    outPng.clear();
+    if (!factory || !MaskDimensionsOk(mask.width, mask.height) ||
+        mask.r8.size() != static_cast<size_t>(mask.width) * mask.height) return false;
+    ComPtr<IStream> stream;
+    ComPtr<IWICBitmapEncoder> encoder;
+    ComPtr<IWICBitmapFrameEncode> frame;
+    HRESULT hr = CreateStreamOnHGlobal(nullptr, TRUE, stream.GetAddressOf());
+    if (SUCCEEDED(hr)) hr = factory->CreateEncoder(GUID_ContainerFormatPng, nullptr, encoder.GetAddressOf());
+    if (SUCCEEDED(hr)) hr = encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache);
+    if (SUCCEEDED(hr)) hr = encoder->CreateNewFrame(frame.GetAddressOf(), nullptr);
+    if (SUCCEEDED(hr)) hr = frame->Initialize(nullptr);
+    if (SUCCEEDED(hr)) hr = frame->SetSize(mask.width, mask.height);
+    WICPixelFormatGUID format = GUID_WICPixelFormat8bppGray;
+    if (SUCCEEDED(hr)) hr = frame->SetPixelFormat(&format);
+    if (FAILED(hr) || !IsEqualGUID(format, GUID_WICPixelFormat8bppGray)) return false; // never another layout
+    for (UINT y = 0; y < mask.height && SUCCEEDED(hr); y += kStripRows) {
+        const UINT rows = std::min<UINT>(kStripRows, mask.height - y);
+        // WIC takes a non-const pointer but only reads from it.
+        hr = frame->WritePixels(rows, mask.width, mask.width * rows,
+                                const_cast<BYTE*>(mask.r8.data() + static_cast<size_t>(y) * mask.width));
+    }
+    if (SUCCEEDED(hr)) hr = frame->Commit();
+    if (SUCCEEDED(hr)) hr = encoder->Commit();
+    STATSTG stat{};
+    if (SUCCEEDED(hr)) hr = stream->Stat(&stat, STATFLAG_NONAME);
+    if (FAILED(hr) || !MaskFileSizeOk(stat.cbSize.QuadPart)) return false;
+    outPng.resize(static_cast<size_t>(stat.cbSize.QuadPart));
+    ULONG got = 0;
+    hr = stream->Seek(LARGE_INTEGER{}, STREAM_SEEK_SET, nullptr);
+    if (SUCCEEDED(hr)) hr = stream->Read(outPng.data(), static_cast<ULONG>(outPng.size()), &got);
+    return SUCCEEDED(hr) && got == outPng.size();
+}
+
+MaskStatus SaveLearnedMask(const std::wstring& masksDir, const DecodedMask& mask, const MaskCancel& cancelled,
+                           MaskLeaf& outLeaf, FileIdentity* outIdentity, std::mutex* commitMutex) noexcept {
+    outLeaf = {};
+    if (outIdentity) *outIdentity = {};
+    struct ComScope {
+        HRESULT hr;
+        ComScope() : hr(CoInitializeEx(nullptr, COINIT_MULTITHREADED)) {}
+        ~ComScope() { if (SUCCEEDED(hr)) CoUninitialize(); }
+    } com;
+    try {
+        // Everything that can go wrong with the picture is found before the folder is touched.
+        std::vector<uint8_t> png;
+        {
+            ComPtr<IWICImagingFactory> factory;
+            if (FAILED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(factory.GetAddressOf()))) ||
+                !EncodeMaskPng(factory.Get(), mask, png)) return MaskStatus::WorkerFailed;
+        }
+        uint32_t w = 0, h = 0;
+        if (CheckPngStructure(png, w, h) != MaskStatus::None || w != mask.width || h != mask.height) return MaskStatus::InvalidPng;
+        if (const MaskStatus st = CheckPngImageData(png, cancelled); st != MaskStatus::Ready) return st;
+
+        PinnedMaskFolder folder;
+        if (const MaskStatus st = folder.Open(masksDir, true); st != MaskStatus::None) return st;
+        uint32_t last = 0;
+        const MaskStatus listed = VisitFolder(folder, cancelled, [&last](std::wstring_view name, const FILE_ID_BOTH_DIR_INFO&) {
+            last = std::max(last, LearnedNumberOf(name));
+        });
+        if (listed != MaskStatus::None) return listed;
+        if (cancelled && cancelled()) return MaskStatus::None;
+
+        NewMaskFile file;
+        if (!file.Create(folder) || !file.Write(png, cancelled)) {
+            return (cancelled && cancelled()) ? MaskStatus::None : MaskStatus::ReadFailed;
+        }
+        // Always past the highest number currently in the folder, so existing files are never replaced.
+        for (uint32_t number = last + 1; number <= kMaxLearnedNumber && number <= last + 100; ++number) {
+            const std::wstring name = LearnedName(number);
+            const std::wstring dest = folder.Path() + L"\\" + name;
+            MaskLeaf leaf{};
+            if (!TryMaskLeaf(name, leaf)) return MaskStatus::WorkerFailed;
+            if (auto hook = MaskTestHooks::beforeSaveRename.load(std::memory_order_acquire)) hook(dest.c_str());
+            std::unique_lock<std::mutex> commit;
+            if (commitMutex) commit = std::unique_lock<std::mutex>(*commitMutex);
+            if (cancelled && cancelled()) return MaskStatus::None;
+            const DWORD err = file.RenameTo(dest);
+            if (err == ERROR_ALREADY_EXISTS || err == ERROR_FILE_EXISTS) continue; // someone was faster: next number
+            if (err != ERROR_SUCCESS) return MaskStatus::ReadFailed;
+            if (!folder.Unchanged() || CheckOpenFile(file.Get()) != MaskStatus::None || !SamePath(FinalPath(file.Get()), dest)) {
+                return MaskStatus::Unsafe;
+            }
+            file.Keep();
+            outLeaf = leaf;
+            if (outIdentity) *outIdentity = file.Identity();
+            return MaskStatus::Ready;
+        }
+        return MaskStatus::TooLarge;
+    } catch (const std::bad_alloc&) {
+        return MaskStatus::NoMemory;
+    } catch (...) {
+        return MaskStatus::WorkerFailed;
+    }
 }
 
 bool RunMaskRequest(const std::wstring& masksDir, const MaskRequest& req, IWICImagingFactory* factory,

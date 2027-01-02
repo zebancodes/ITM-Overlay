@@ -348,6 +348,11 @@ struct MaskFrameState {
     MaskLeaf leaf{};
     MaskPixels pixels{};
     bool overlay = false;   // requested temporary cyan view
+    // Learn HUD result being reviewed. Drawn instead of the mask above while present, but never part of
+    // the settings, a preset, Undo or a clean screenshot.
+    uint64_t draftContentId = 0;
+    MaskPixels draftPixels{};
+    bool draftOverlay = false; // with the cyan view
 };
 
 enum class MaskStatus : uint8_t {
@@ -361,6 +366,52 @@ struct MaskCatalog {
     uint64_t serial = 0;          // advances only when the list itself changes
     std::vector<MaskLeaf> leaves; // sorted real files, excludes None
     bool truncated = false;
+};
+
+// ============================================================================
+// Learn HUD: a short recording of camera movement becomes a reviewed UI mask (hud_learner.h).
+// ============================================================================
+enum class LearnHudState : uint32_t {
+    Idle = 0,
+    Armed,      // waiting until the game is on screen with HDR running
+    Countdown,
+    Recording,
+    Processing, // finding the HUD, or writing the PNG
+    Review,     // a draft is shown and can be changed
+    Failed      // like Idle, with a message
+};
+constexpr uint32_t kLearnHudStateCount = 7;
+inline bool LearnHudBusy(LearnHudState s) { return s != LearnHudState::Idle && s != LearnHudState::Failed; }
+struct LearnHudDraft;
+
+struct LearnHudStatus {
+    LearnHudState state = LearnHudState::Idle;
+    uint64_t session = 0;          // one per click on Learn HUD or Add to Mask
+    bool adding = false;           // the result is added to the current mask
+    bool saving = false;           // Processing: writing the PNG
+    bool hasTarget = false;        // Armed: HDR was started on a window
+    uint32_t countdownSec = 0;
+    uint32_t progressPercent = 0;
+    bool needX = false, needY = false; // Recording: this direction of camera movement is still missing
+    std::shared_ptr<const LearnHudDraft> draft;
+    uint64_t included = 0;         // one bit per region of the draft
+    float coverage = 0.0f;         // share of the picture the mask would cover
+    std::wstring message;          // Failed, or Review after a failed save
+};
+
+// Render thread: what it was asked to sample, what went wrong, and where samples were lost on their way.
+// The numbers belong to `run` alone, stay readable after it has ended, and are never written anywhere.
+struct LearnRenderReport {
+    uint64_t run = 0;
+    bool failed = false; // no graphics memory for the samples
+    uint32_t eligible = 0;      // new frames drawn while a sample was due; one that could not be taken stays due
+    uint32_t queued = 0;        // sampled on the GPU
+    uint32_t ringFull = 0;      // not sampled: every copy was still on its way
+    uint32_t unsafeDropped = 0; // sampled, then thrown away: not proven to be SDR
+    uint32_t mapped = 0;        // read back
+    uint32_t submitted = 0;     // handed to the analysis
+    uint32_t queueFull = 0;     // not handed over: the analysis was busy. Any other refusal: the recording was over
+    bool operator==(const LearnRenderReport&) const = default;
 };
 
 // What the render thread last did with one payload, on one device.
@@ -1052,6 +1103,7 @@ struct UiStatusSnapshot {
     uint64_t maskContentId = 0;
     uint32_t maskWidth = 0;
     uint32_t maskHeight = 0;
+    LearnHudStatus learn{};
 };
 
 // [P0-1] Typed mailbox commands executed strictly on the Main/Overlay thread.
@@ -1085,7 +1137,12 @@ enum class HostCommandType : uint32_t {
     DragDisplayPeak,
     CycleMask,
     RefreshMasks,
-    ToggleMaskOverlay
+    ToggleMaskOverlay,
+    StartLearnHud,
+    CancelLearnHud,
+    ToggleLearnRegion,
+    SaveLearnHud,
+    RetryLearnHud
 };
 
 enum class PrimaryActionKind : uint32_t {
@@ -1115,8 +1172,12 @@ struct HostCommand {
     uint64_t presetOpToken = 0; // Load / Save: identifies this request in the status snapshot
     int maskStep = 0;                   // CycleMask: -1 or +1 from the latest selection
     uint64_t maskCatalogSerial = 0;     // CycleMask: the list that was on screen
-    MaskLeaf expectedMaskLeaf{};        // InvertMask edit / ToggleMaskOverlay: the file the click was about
-    uint64_t expectedMaskContentId = 0; // ToggleMaskOverlay (flag = only turn off)
+    MaskLeaf expectedMaskLeaf{};        // InvertMask edit / ToggleMaskOverlay / Add to Mask: the file the click was about
+    uint64_t expectedMaskContentId = 0; // ToggleMaskOverlay (flag = only turn off) / Add to Mask
+    bool expectedMaskInvert = false;    // Add to Mask
+    uint64_t learnSession = 0;  // every Learn HUD command: the recording the click was about, for Start the last one
+    uint64_t learnIncluded = 0; // SaveLearnHud: the areas that were on screen
+    uint32_t learnRegion = 0;   // ToggleLearnRegion
     uint64_t panicEpoch = 0; // stamped on enqueue; commands older than the last Stop/Panic are dropped
 };
 
@@ -1216,6 +1277,13 @@ struct AppSharedState {
     bool enableMaskIo = false;      // no worker, no folder access unless set
     bool maskAppFolderIo = false;   // only the normal GUI: may use <exe>\\masks
     std::wstring testMasksDir;      // private absolute "...\\masks" folder for tests
+    uint64_t learnRun = 0;          // nonzero: the render thread samples for this recording
+    LearnRenderReport learnRender{};
+    std::atomic<uint32_t> testInjectLearnAllocFail{0};
+    std::atomic<uint32_t> testLearnCountdownMs{0};     // nonzero: instead of two seconds
+    std::atomic<uint32_t> testLearnTimeoutMs{0};       // nonzero: instead of twenty seconds
+    std::atomic<uint64_t> testLearnSamples{0};         // samples handed to the analysis
+    std::atomic<bool> testLearnResources{false};       // the render thread holds sampling resources
     std::atomic<uint64_t> testHideCalls{0};           // HideOverlayImmediate() calls
     std::atomic<uint64_t> testMaskUploads{0};         // real mask textures created by the render loop
     std::atomic<bool> testMaskProbe{false};           // sample every frame just before Present
@@ -1226,6 +1294,7 @@ struct AppSharedState {
         uint64_t revision = 0;
         uint64_t settingsVersion = 0;
         bool leafMatches = true; // resident file is the file selected in the frame's settings
+        uint64_t draftId = 0;    // Learn HUD draft drawn instead; 0 = none
         float left[3]{};         // scRGB at 1/4 of the width, middle row
         float right[3]{};        // scRGB at 3/4 of the width, middle row
     };

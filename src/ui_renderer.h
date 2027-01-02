@@ -111,6 +111,12 @@ enum class UiControlId : uint32_t {
     SldRenofxStart,
     SldRenofxRamp,
     SldRenofxGamutExp,
+    BtnLearnHud,
+    BtnLearnAdd,
+    BtnLearnCancel,
+    LearnRegionMap,
+    BtnLearnSave,
+    BtnLearnRetry,
     MaxControlId
 };
 
@@ -118,7 +124,8 @@ enum class UiControlKind : uint32_t {
     Button,
     Toggle,
     Combo,
-    Slider
+    Slider,
+    RegionMap // the Learn HUD picture: a click counts for the area under the pointer
 };
 
 struct UiControlItem {
@@ -145,6 +152,7 @@ struct UiViewState {
     AdvancedSubTab advTab = AdvancedSubTab::ToneColor;
     bool shotOptionsOpen = false;
     bool hasUndo = false;
+    uint32_t learnRegion = 0; // area chosen with the keyboard in the Learn HUD picture
 };
 
 // Output & Shots shows the screenshot settings inline, so the drawer never repeats them there.
@@ -237,6 +245,10 @@ public:
     // The same rule with live state: adds the UI mask controls and what they share with edge dimming.
     static bool SettingControlEnabled(UiControlId id, const UiStatusSnapshot& status);
     static const wchar_t* MaskStatusNote(const UiStatusSnapshot& status);
+    static std::wstring LearnStatusLine(const LearnHudStatus& learn); // while it is busy
+    static std::wstring LearnReviewSummary(const LearnHudStatus& learn);
+    // The area of the draft at a point of the drawn picture, with some slack for small ones; -1: none.
+    static int LearnRegionAt(const UiControlItem& map, const LearnHudStatus& learn, float xDip, float yDip);
     static bool ColorRangeHasNoEffect(const Settings& s);
     static UiControlId NextFocus(const std::vector<UiControlItem>& items, UiControlId current, int dir);
     static bool SliderTrackHit(const UiControlItem& it, float xDip); // where a drag may start
@@ -275,6 +287,10 @@ private:
     bool VerifyItemOrder(std::wstring& outDetail) const;
     bool VerifyMaskLayouts(const std::vector<WindowListEntry>& windows, const std::vector<std::wstring>& presets,
                            float widthDip, float heightDip, int& checkedCases, std::wstring& outDetail);
+    bool VerifyLearnLayouts(const std::vector<WindowListEntry>& windows, const std::vector<std::wstring>& presets,
+                            float widthDip, float heightDip, int& checkedCases, std::wstring& outDetail);
+    void DrawRegionMap(const UiControlItem& it, const LearnHudStatus& learn, bool focused, uint32_t chosen);
+    void ReleaseLearnBitmaps() noexcept;
     void DrawLabel(const std::wstring& text, const D2D1_RECT_F& rect, ID2D1Brush* brush,
                    float startSz, float minSz, DWRITE_FONT_WEIGHT weight = DWRITE_FONT_WEIGHT_NORMAL,
                    DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_LEADING, bool ellipsize = false);
@@ -303,6 +319,14 @@ private:
     ComPtr<ID2D1SolidColorBrush> brOk_;
     ComPtr<ID2D1SolidColorBrush> brOkBg_;
     ComPtr<ID2D1SolidColorBrush> brTrack_;
+    ComPtr<ID2D1SolidColorBrush> brLearn_;
+
+    // Learn HUD review, made when a draft is first drawn and dropped with it.
+    std::shared_ptr<const LearnHudDraft> learnDrawn_;
+    uint64_t learnDrawnIncluded_ = 0;
+    ComPtr<ID2D1Bitmap1> learnThumb_;
+    ComPtr<ID2D1Bitmap1> learnAreas_;
+    ComPtr<ID2D1StrokeStyle1> learnDash_;
 
     std::vector<UiControlItem> items_;
     D2D1_RECT_F headerRect_{};
@@ -325,6 +349,9 @@ private:
     std::wstring shotPrivacyText_;
     D2D1_RECT_F legendRect_{};
     std::wstring legendText_;
+    D2D1_RECT_F learnTextRect_{};
+    std::wstring learnText_;
+    bool learnTextIsError_ = false;
     D2D1_RECT_F transportRect_{};
     std::wstring transportText_;
     D2D1_RECT_F statusRect_{};

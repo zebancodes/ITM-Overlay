@@ -6,6 +6,7 @@
 #include "telemetry.h"
 #include "screenshot.h"
 #include "ui_mask.h"
+#include "hud_learner.h"
 
 namespace wgc_itm {
 
@@ -45,6 +46,9 @@ struct ShowSnapshot {
     ForegroundVerdict fg = ForegroundVerdict::DenyNullOrUninspectable;
     bool obstructionClear = false;
 };
+
+// What to tell the user after a recording that made no mask. `timedOutSec`: its length if its time ran out, else 0.
+const wchar_t* LearnFailureText(LearnFailure f, const LearnProgress& counts, double timedOutSec);
 
 class OverlayHost {
 public:
@@ -102,6 +106,14 @@ public:
     void CycleMask(int step, uint64_t catalogSerial); // None and the listed files form one ring
     void RefreshMasks();                              // rereads the folder and the selected file
     void ToggleMaskOverlay(const MaskLeaf& expectedLeaf, uint64_t expectedContentId, bool onlyOff = false);
+    // Learn HUD. Everything after Start names the session it was clicked in; anything else is stale.
+    // `clicked`: the Add to Mask command behind it; nothing starts if that mask is no longer the current one.
+    void StartLearnHud(bool addToMask, const HostCommand* clicked = nullptr);
+    void CancelLearnHud(uint64_t session);
+    void ToggleLearnRegion(uint64_t session, uint32_t region);
+    void SaveLearnHud(uint64_t session, uint64_t included);
+    void RetryLearnHud(uint64_t session);
+    LearnHudState LearnState() const { return learn_.state; }
     void RevokeShowPermission(); // immediate and final: used on shutdown
 
     bool CanPublishActiveCapture() const;
@@ -171,6 +183,18 @@ private:
     void ClearMaskOverlay();
     void PublishMaskContent(MaskPixels pixels, MaskStatus status); // a new content ID, also for a clear
     void AdoptMaskCatalog(const std::shared_ptr<const MaskCatalog>& found);
+    std::wstring MasksDir() const;  // empty: this host may not touch masks
+    void PollLearn(double nowMs);
+    bool LearnPictureLive() const;  // HDR is on screen and frames are arriving
+    void StopLearnSampling();
+    void EndLearn(LearnHudState state, const wchar_t* message); // drops the draft; the selected mask is as it was
+    // Saving needs neither the game nor the GPU. Once it has begun it always runs to its end, so that a file
+    // that was written is also the one in use.
+    bool LearnSaving() const { return learn_.state == LearnHudState::Processing && learn_.saving; }
+    void AbortLearn(const wchar_t* message); // while saving: only takes the preview off the screen
+    void CheckLearnAborts(); // whatever makes the recording or the draft worthless
+    void PublishDraft(MaskPixels pixels, bool overlay);
+    void ReleaseHeldLearnDraft(); // the saved draft, if it is still up; its file and the reload go on
 
     std::shared_ptr<AppSharedState> shared_;
     DWORD ownerThreadId_ = 0;
@@ -277,6 +301,27 @@ private:
     MaskStatus maskStatus_ = MaskStatus::None;
     bool maskRefreshing_ = false;
     bool maskScanned_ = false;       // until a first scan finishes, every request may create the folder
+
+    // Learn HUD. The thread behind it starts with the first recording.
+    LearnHudWorker learnWorker_;
+    LearnHudStatus learn_{};           // what Control Studio shows
+    uint64_t learnSessionSerial_ = 0;
+    uint64_t learnRunSerial_ = 0;
+    uint64_t learnRun_ = 0;            // one per attempt at recording; 0 = none
+    uint64_t learnDraftSerial_ = 0;
+    uint64_t learnRebuilds_ = 0;       // previews still being made
+    double learnDeadlineMs_ = 0.0;     // end of the countdown or of the recording
+    double learnBeganMs_ = 0.0;        // start of the recording
+    double learnTimedOutSec_ = 0.0;    // how long it was when its time ran out; 0 = it has not
+    TargetIdentity learnTarget_{};     // the window it is about
+    uint64_t learnAttachId_ = 0;
+    uint32_t learnW_ = 0, learnH_ = 0; // picture size once the countdown began
+    MaskPixels learnBase_;             // Add to Mask: the mask as it was at the click
+    bool learnBaseInvert_ = false;
+    bool learnHoldDraft_ = false;      // saved: show the draft until its PNG has been loaded
+    uint64_t learnHoldMaskSerial_ = 0; // the mask request that loads it
+    bool learnAbortAfterSave_ = false; // something ended the review while its mask was being saved
+    friend struct LearnHostProbe;      // --selftest: puts a real draft up for review without a game
 };
 
 } // namespace wgc_itm
